@@ -1,4 +1,7 @@
-# web-console
+<p align="center">
+  <img src="web/public/favicon.svg" width="68" height="68" alt="">
+</p>
+<h1 align="center">web-console</h1>
 
 <p align="center">
   <b>A modern, lightweight, secure portal for your personal devices</b>
