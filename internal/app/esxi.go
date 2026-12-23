@@ -12,8 +12,6 @@ import (
 	"strings"
 )
 
-type esxiAdapter struct{}
-
 func esxiSDKPath(path string) bool { return path == "/sdk" || path == "/sdk/" }
 
 type soapNode struct {
@@ -155,54 +153,71 @@ func esxiSOAP(ctx context.Context, c *http.Client, s Service, auth nativeAuth, o
 
 var esxiVersionPattern = regexp.MustCompile(`^[0-9]+(?:\.[0-9]+){1,4}$`)
 
-func (esxiAdapter) Login(ctx context.Context, c *http.Client, s Service, cred Credentials) error {
-	text, err := publicDeviceText(ctx, c, s, "/sdk/vimServiceVersions.xml")
-	if err != nil {
-		return err
-	}
-	var versions soapNode
-	if xml.Unmarshal([]byte(text), &versions) != nil {
-		return errNativeProtocol
-	}
-	version := ""
-	for _, namespace := range versions.Children {
-		if namespace.Name == "namespace" && namespace.value("name") == "urn:vim25" {
-			version = namespace.value("version")
-			break
+// Keep SOAP session identifiers and manager references out of the Lua VM.
+func (auth *nativeAuth) vimHandshake(ctx context.Context, c *http.Client, s Service, cmd protocolAction, path string) (map[string]any, error) {
+	switch cmd.Op {
+	case "soap-version":
+		text, err := publicDeviceText(ctx, c, s, path)
+		if err != nil {
+			return nil, err
 		}
-	}
-	if !esxiVersionPattern.MatchString(version) {
-		return errNativeProtocol
-	}
-	auth := nativeAuth{CSRF: token(), Version: version}
-	content, err := esxiSOAP(ctx, c, s, auth, "RetrieveServiceContent", `<_this type="ServiceInstance">ServiceInstance</_this>`)
-	if err != nil {
-		return err
-	}
-	auth.SessionManager, auth.PropertyCollector = content.value("sessionManager"), content.value("propertyCollector")
-	if auth.SessionManager == "" || auth.PropertyCollector == "" {
-		return errNativeProtocol
-	}
-	root, err := esxiSOAP(ctx, c, s, auth, "Login", `<_this type="SessionManager">`+xmlValue(auth.SessionManager)+`</_this><userName>`+xmlValue(cred.Username)+`</userName><password>`+xmlValue(cred.Password)+`</password><locale>en_US</locale>`)
-	if err != nil {
-		return err
-	}
-	session := root.find("LoginResponse").find("returnval")
-	if session == nil {
-		return errNativeProtocol
-	}
-	auth.Username, auth.SessionID = session.value("userName"), session.value("key")
-	u, _ := url.Parse(s.UpstreamURL + "/sdk")
-	for _, cookie := range c.Jar.Cookies(u) {
-		if cookie.Name == "vmware_soap_session" {
-			auth.Token = cookie.Value
+		var versions soapNode
+		if xml.Unmarshal([]byte(text), &versions) != nil {
+			return nil, errNativeProtocol
 		}
+		version := ""
+		for _, namespace := range versions.Children {
+			if namespace.Name == "namespace" && namespace.value("name") == "urn:vim25" {
+				version = namespace.value("version")
+				break
+			}
+		}
+		if !esxiVersionPattern.MatchString(version) {
+			return nil, errNativeProtocol
+		}
+		*auth = nativeAuth{CSRF: token(), Version: version}
+		return map[string]any{"version": version}, nil
+	case "soap-discover":
+		if auth.Version == "" {
+			return nil, errLuaRun
+		}
+		content, err := esxiSOAP(ctx, c, s, *auth, "RetrieveServiceContent", `<_this type="ServiceInstance">ServiceInstance</_this>`)
+		if err != nil {
+			return nil, err
+		}
+		auth.SessionManager, auth.PropertyCollector = content.value("sessionManager"), content.value("propertyCollector")
+		if auth.SessionManager == "" || auth.PropertyCollector == "" {
+			return nil, errNativeProtocol
+		}
+		return map[string]any{"ready": true}, nil
+	case "soap-login":
+		user, _ := cmd.Fields["userName"].(string)
+		password, _ := cmd.Fields["password"].(string)
+		locale, _ := cmd.Fields["locale"].(string)
+		if auth.SessionManager == "" || user == "" || password == "" || !recipeField.MatchString(locale) {
+			return nil, errLuaRun
+		}
+		root, err := esxiSOAP(ctx, c, s, *auth, "Login", `<_this type="SessionManager">`+xmlValue(auth.SessionManager)+`</_this><userName>`+xmlValue(user)+`</userName><password>`+xmlValue(password)+`</password><locale>`+locale+`</locale>`)
+		if err != nil {
+			return nil, err
+		}
+		session := root.find("LoginResponse").find("returnval")
+		if session == nil {
+			return nil, errNativeProtocol
+		}
+		auth.Username, auth.SessionID = session.value("userName"), session.value("key")
+		u, _ := url.Parse(s.UpstreamURL + "/sdk")
+		for _, cookie := range c.Jar.Cookies(u) {
+			if cookie.Name == "vmware_soap_session" {
+				auth.Token = cookie.Value
+			}
+		}
+		if auth.Token == "" || auth.SessionID == "" || auth.Username == "" {
+			return nil, errNativeProtocol
+		}
+		return map[string]any{"user": auth.Username}, nil
 	}
-	if auth.Token == "" || auth.SessionID == "" || auth.Username == "" {
-		return errNativeProtocol
-	}
-	saveNativeSession(c, s, auth)
-	return nil
+	return nil, errLuaRun
 }
 
 func esxiCurrentSession(root *soapNode) *soapNode {
@@ -221,38 +236,25 @@ func esxiCurrentSession(root *soapNode) *soapNode {
 	return visit(root)
 }
 
-func (esxiAdapter) Check(ctx context.Context, c *http.Client, s Service) error {
+func vimSession(ctx context.Context, c *http.Client, s Service) (map[string]any, error) {
 	auth := nativeSession(c, s)
 	if auth.Token == "" || auth.PropertyCollector == "" || auth.SessionManager == "" {
-		return errNeedsLogin
+		return nil, errNeedsLogin
 	}
 	root, err := esxiSOAP(ctx, c, s, auth, "RetrievePropertiesEx", `<_this type="PropertyCollector">`+xmlValue(auth.PropertyCollector)+`</_this><specSet><propSet><type>SessionManager</type><pathSet>currentSession</pathSet></propSet><objectSet><obj type="SessionManager">`+xmlValue(auth.SessionManager)+`</obj></objectSet></specSet><options/>`)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	session := esxiCurrentSession(root)
-	if session == nil || session.value("key") == "" || session.value("userName") == "" {
-		return errNeedsLogin
-	}
-	return nil
+	return map[string]any{"active": session != nil && session.value("key") != "" && session.value("userName") != ""}, nil
 }
-func (esxiAdapter) Logout(ctx context.Context, c *http.Client, s Service) error {
+func vimLogout(ctx context.Context, c *http.Client, s Service) error {
 	auth := nativeSession(c, s)
 	if auth.Token != "" && auth.SessionManager != "" {
 		_, _ = esxiSOAP(ctx, c, s, auth, "Logout", `<_this type="SessionManager">`+xmlValue(auth.SessionManager)+`</_this>`)
 	}
 	clearNativeSession(c, s)
 	return nil
-}
-func (esxiAdapter) Expired(resp *http.Response) bool {
-	if resp.StatusCode == 401 {
-		return true
-	}
-	if resp.StatusCode != 500 || resp.Request == nil || !esxiSDKPath(resp.Request.URL.Path) {
-		return false
-	}
-	root, err := decodeSOAP(responsePrefix(resp, 64<<10))
-	return err == nil && soapFault(root, "NotAuthenticated")
 }
 
 const esxiBootstrap = `
@@ -386,18 +388,14 @@ func visitESXiReferences(root *soapNode, visit func(string)) {
 	}
 }
 
-func init() {
+func esxiProxy() proxyHooks {
 	profile := nativeProfile{
 		Bootstrap: esxiBootstrap, InitSession: (*App).ensureESXiCSRF,
 		Redirect:    func(path string) bool { return path == "/" },
 		InspectPath: esxiSDKPath, Body: esxiBody, OnResponse: captureESXiResponse,
 	}
-	registerPlugin(devicePlugin{
-		Info:  pluginInfo{ID: "esxi", Label: "ESXi", Mode: modeAuto, Icon: "server", Entry: "/ui/", Description: "虚拟机与主机管理"},
-		Order: 70, Adapter: esxiAdapter{},
-		Proxy: profile.hooks(proxyHooks{Apply: esxiAuth, CanRetry: safeDeviceRequest, SessionCookie: "vmware_soap_session",
-			BrowserCookie: func(c *http.Cookie) bool { return c.Name != "vmware_soap_session" },
-		}),
+	return profile.hooks(proxyHooks{Apply: esxiAuth, CanRetry: safeDeviceRequest, SessionCookie: "vmware_soap_session",
+		BrowserCookie: func(c *http.Cookie) bool { return c.Name != "vmware_soap_session" },
 	})
 }
 

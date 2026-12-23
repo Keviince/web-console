@@ -1,15 +1,12 @@
 package app
 
 import (
-	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/url"
 	"strings"
 )
 
-type pveAdapter struct{}
 type pveLoginResponse struct {
 	Data struct {
 		Ticket   string `json:"ticket"`
@@ -22,65 +19,11 @@ func validPVETicket(ticket string) bool {
 	return strings.HasPrefix(ticket, "PVE:") && !pveChallenge(ticket) && len(ticket) < 32<<10 && !strings.ContainsAny(ticket, "\r\n\x00 \";")
 }
 
-func (pveAdapter) Login(ctx context.Context, c *http.Client, s Service, cred Credentials) error {
-	user := cred.Username
-	if !strings.Contains(user, "@") {
-		user += "@pam"
-	}
-	resp, err := call(ctx, c, "POST", s.UpstreamURL+"/api2/json/access/ticket", url.Values{"username": {user}, "password": {cred.Password}, "new-format": {"1"}})
-	if err != nil {
-		return err
-	}
-	if resp.StatusCode == 429 {
-		finish(resp)
-		return errNativeRateLimit
-	}
-	if resp.StatusCode != 200 {
-		finish(resp)
-		return errLogin
-	}
-	var result pveLoginResponse
-	if err := nativeJSON(resp, &result); err != nil {
-		return err
-	}
-	if pveChallenge(result.Data.Ticket) {
-		return errNativeInteractive
-	}
-	if !validPVETicket(result.Data.Ticket) || result.Data.Username != user || result.Data.CSRF == "" || strings.ContainsAny(result.Data.CSRF, "\r\n") {
-		return errNativeProtocol
-	}
-	storePVETicket(c, s, nativeAuth{Token: result.Data.Ticket, Username: user, CSRF: result.Data.CSRF})
-	return nil
-}
-
 func storePVETicket(c *http.Client, s Service, auth nativeAuth) {
 	saveNativeSession(c, s, auth)
 	u, _ := url.Parse(s.UpstreamURL + "/")
 	c.Jar.SetCookies(u, []*http.Cookie{{Name: "PVEAuthCookie", Value: auth.Token, Path: "/", HttpOnly: true, Secure: u.Scheme == "https"}})
 }
-
-func (pveAdapter) Check(ctx context.Context, c *http.Client, s Service) error {
-	if nativeSession(c, s).Token == "" {
-		return errNeedsLogin
-	}
-	resp, err := call(ctx, c, "GET", s.UpstreamURL+"/api2/json/access/permissions", nil)
-	if err != nil {
-		return err
-	}
-	defer finish(resp)
-	if resp.StatusCode == 401 {
-		return errNeedsLogin
-	}
-	if resp.StatusCode != 200 {
-		return errors.New("PVE 会话检查失败")
-	}
-	return nil
-}
-func (pveAdapter) Logout(_ context.Context, c *http.Client, s Service) error {
-	clearNativeSession(c, s)
-	return nil
-}
-func (pveAdapter) Expired(resp *http.Response) bool { return resp.StatusCode == 401 }
 
 func pveLoginPath(path string) bool {
 	return path == "/api2/json/access/ticket" || path == "/api2/extjs/access/ticket"
@@ -159,20 +102,16 @@ func pveAuth(r *http.Request, s Service, g *gatewaySession) {
 	}
 }
 
-func init() {
+func pveProxy() proxyHooks {
 	profile := nativeProfile{Bootstrap: pveBootstrap, InspectPath: pveLoginPath, Body: pveBody, OnLogin: capturePVELogin}
-	registerPlugin(devicePlugin{
-		Info:  pluginInfo{ID: "pve", Label: "PVE", Mode: modeAuto, Icon: "server", Entry: "/", UserPlaceholder: "root@pam / user@pve", Description: "虚拟机与主机管理"},
-		Order: 60, Adapter: pveAdapter{},
-		Proxy: profile.hooks(proxyHooks{Apply: pveAuth, CanRetry: safeRequest, SessionCookie: "PVEAuthCookie",
-			BrowserCookie: func(c *http.Cookie) bool {
-				if c.Name == "PVEAuthCookie" && !pveChallenge(c.Value) {
-					c.Value = nativeBrowserMarker
-					c.HttpOnly = false
-				}
-				return true
-			},
-		}),
+	return profile.hooks(proxyHooks{Apply: pveAuth, CanRetry: safeRequest, SessionCookie: "PVEAuthCookie",
+		BrowserCookie: func(c *http.Cookie) bool {
+			if c.Name == "PVEAuthCookie" && !pveChallenge(c.Value) {
+				c.Value = nativeBrowserMarker
+				c.HttpOnly = false
+			}
+			return true
+		},
 	})
 }
 

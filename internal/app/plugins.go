@@ -80,14 +80,17 @@ type proxyHooks struct {
 
 type pluginRegistry map[string]*devicePlugin
 
-var plugins = pluginRegistry{}
+var builtins = pluginRegistry{}
 var pluginKey = regexp.MustCompile("^[a-z][a-z0-9_-]{0,63}$")
 var errPluginUnavailable = errors.New("设备插件不可用，请检查当前版本是否包含该插件")
 
 // Compiled plugins are registered during package initialization. Runtime
 // installs publish a separate, immutable snapshot for each Store.
 func registerPlugin(p devicePlugin) {
-	if err := plugins.add(p); err != nil {
+	if _, reserved := deviceDefaults[p.Info.ID]; reserved || customID(p.Info.ID) {
+		panic("reserved runtime plugin ID: " + p.Info.ID)
+	}
+	if err := builtins.add(p); err != nil {
 		panic(err)
 	}
 }

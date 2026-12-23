@@ -106,3 +106,81 @@ test('mobile upload recovers from invalid files and previews JSON', async ({ pag
   await button('确认安装').click()
   await expect(page.getByRole('status')).toContainText('已安装「设备控制面板」')
 })
+
+test('manage the shipped adapters exactly like an uploaded Lua package', async ({ page }) => {
+  const catalog = JSON.parse(readFileSync(process.env.WEBCONSOLE_PLUGINS_BROWSER_FIXTURE!, 'utf8'))
+  const originals = Object.fromEntries(
+    ['pikvm', 'nanokvm', 'blikvm', 'glinet', 'openwrt', 'pve', 'esxi', 'tplink', 'xiaomi', 'cpa'].map((id) => {
+      const file = readFileSync('../internal/app/devices/' + id + '.lua', 'utf8')
+      const [header, source] = file.slice(4).split(']]')
+      const m = JSON.parse(header)
+      m.auth.script = source.trim()
+      return [id, m]
+    }),
+  )
+  const installed = new Map(
+    Object.entries(originals).map(([id, manifest]) => [id, { manifest, revision: '1', enabled: true }]),
+  )
+  await page.route('**/api/**', async (route) => {
+    const req = route.request()
+    const { pathname, searchParams } = new URL(req.url())
+    const method = req.method()
+    const root = '/api/runtime-plugins'
+    if (pathname === '/api/me')
+      return route.fulfill({ json: { name: 'Admin', csrfToken: 'csrf', deviceDomain: 'portal.example.com' } })
+    if (pathname === '/api/services') return route.fulfill({ json: [] })
+    if (pathname === '/api/device-plugins')
+      return route.fulfill({
+        json: catalog.filter(
+          (p: { id: string }) => ['basic', 'proxy', 'link'].includes(p.id) || installed.get(p.id)?.enabled,
+        ),
+      })
+    if (pathname === root + '/defaults') return route.fulfill({ json: originals })
+    if (pathname === root + '/preview') return route.fulfill({ json: req.postDataJSON() })
+    if (method === 'GET' && pathname === root) return route.fulfill({ json: Array.from(installed.values()) })
+    expect(req.headers()['x-csrf-token']).toBe('csrf')
+    if (method === 'DELETE') {
+      expect(pathname).toBe(root + '/tplink')
+      expect(searchParams.get('revision')).toBe('1')
+      installed.delete('tplink')
+      return route.fulfill({ json: { ok: true } })
+    }
+    expect(method).toBe('POST')
+    expect(req.postDataJSON()).toEqual(originals.tplink)
+    const item = { manifest: req.postDataJSON(), enabled: true, revision: '2' }
+    installed.set('tplink', item)
+    return route.fulfill({ json: item })
+  })
+  await page.goto('/')
+  const dialog = page.getByRole('dialog')
+  const button = (name: string) => dialog.getByRole('button', { name, exact: true })
+  await page.getByRole('button', { name: '设备插件' }).click()
+  await expect(dialog.getByText('已安装插件 · 10')).toBeVisible()
+  await expect(dialog.getByText(/内置类型/)).toContainText('HTTP Basic Auth')
+  await expect(dialog.locator('article')).toHaveCount(10)
+  await dialog.getByLabel('搜索设备插件').fill('tp-link')
+  await expect(dialog.locator('article')).toHaveCount(1)
+  const download = page.waitForEvent('download')
+  await button('导出').click()
+  const file = await download
+  expect(file.suggestedFilename()).toBe('tplink.lua')
+  await button('卸载').click()
+  await button('确认卸载').click()
+  await expect(dialog.getByText('已安装插件 · 9')).toBeVisible()
+  await button('恢复默认插件').click()
+  await expect(dialog.getByText('默认插件库 · 10')).toBeVisible()
+  await dialog.getByLabel('搜索设备插件').fill('tplink')
+  await button('重新安装').click()
+  await expect(button('确认安装')).toBeDisabled()
+  await button('取消').click()
+  await button('返回已安装').click()
+  await dialog
+    .getByLabel('选择插件文件')
+    .setInputFiles({ name: 'tplink.lua', mimeType: 'text/plain', buffer: readFileSync(await file.path()) })
+  await expect(dialog.getByText('/web-static/js/su/su.js', { exact: true })).toBeVisible()
+  await expect(dialog.getByLabel('Lua 脚本')).toContainText('before_request')
+  await dialog.getByRole('checkbox').check()
+  await button('确认安装').click()
+  await expect(dialog.getByText('已安装插件 · 10')).toBeVisible()
+  await expect(dialog.getByRole('status')).toContainText('TP-Link')
+})

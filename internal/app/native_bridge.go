@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"golang.org/x/net/html"
@@ -28,7 +29,7 @@ func (n nativeProfile) serveBridge(a *App, w http.ResponseWriter, r *http.Reques
 		g.authMu.Lock()
 		g.Manual = true
 		g.Version++
-		clearNativeSession(&http.Client{Jar: g.Jar}, s)
+		n.clear(&http.Client{Jar: g.Jar}, s)
 		g.authMu.Unlock()
 		g.disconnect()
 		w.WriteHeader(204)
@@ -47,13 +48,26 @@ func (n nativeProfile) serveBridge(a *App, w http.ResponseWriter, r *http.Reques
 	auth := nativeSession(&http.Client{Jar: g.Jar}, s)
 	config, _ := json.Marshal(map[string]any{"kind": s.Type, "authenticated": auth.Token != "", "csrf": g.CSRF, "generation": g.Version, "expires": g.Expires.Format(http.TimeFormat)})
 	g.authMu.Unlock()
+	bootstrap := n.Bootstrap
+	if n.Marker != nil {
+		key, err := n.Marker()
+		if err != nil {
+			http.Error(w, "插件页面初始化失败", 500)
+			return true
+		}
+		bootstrap += fmt.Sprintf(`
+        const key=%q;
+        if(config.authenticated)localStorage.setItem(key,marker);else remove.call(localStorage,key);
+        Storage.prototype.removeItem=function(k){remove.call(this,k);if(this===localStorage&&k===key)logout();};
+        `, key)
+	}
 	_, _ = fmt.Fprintf(w, `(()=>{
 const config=%s, marker=%q;
 const remove=Storage.prototype.removeItem;
 function cookie(name,value){document.cookie=name+'='+encodeURIComponent(value)+';path=/;SameSite=Strict;expires='+config.expires+(location.protocol==='https:'?';Secure':'');}
 function logout(){config.authenticated=false;cookie('wc_native_manual',config.csrf);fetch('/__webconsole/native/logout',{method:'POST',credentials:'same-origin',keepalive:true,headers:{'Content-Type':'application/json'},body:JSON.stringify({csrf:config.csrf})}).catch(()=>{});}
 %s
-})();`, config, nativeBrowserMarker, n.Bootstrap)
+})();`, config, nativeBrowserMarker, bootstrap)
 	return true
 }
 
@@ -69,9 +83,15 @@ func (a *App) prepareNativePage(r *http.Request, s Service, g *gatewaySession) e
 		return err
 	}
 	defer c.Transport.(*http.Transport).CloseIdleConnections()
-	err = plugins[s.Type].Adapter.Check(r.Context(), c, s)
+	p := a.store.registry()[s.Type]
+	if p == nil || p.Adapter == nil {
+		return errPluginUnavailable
+	}
+	err = p.Adapter.Check(r.Context(), c, s)
 	if err == errNeedsLogin {
-		clearNativeSession(c, s)
+		if p.Proxy.Clear != nil {
+			p.Proxy.Clear(c, s)
+		}
 		return nil
 	}
 	if err != nil {
@@ -139,7 +159,7 @@ func nativeRedirectLocation(value string, s Service, g *gatewaySession) string {
 	return value
 }
 
-func (a *App) consumeNativeLogoutMarker(w http.ResponseWriter, r *http.Request, s Service, g *gatewaySession) {
+func (n nativeProfile) consumeNativeLogoutMarker(a *App, w http.ResponseWriter, r *http.Request, s Service, g *gatewaySession) {
 	if r.Method != "GET" || !documentNavigation(r) {
 		return
 	}
@@ -150,8 +170,16 @@ func (a *App) consumeNativeLogoutMarker(w http.ResponseWriter, r *http.Request, 
 	g.authMu.Lock()
 	g.Manual = true
 	g.Version++
-	clearNativeSession(&http.Client{Jar: g.Jar}, s)
+	n.clear(&http.Client{Jar: g.Jar}, s)
 	g.authMu.Unlock()
 	g.disconnect()
 	http.SetCookie(w, &http.Cookie{Name: "wc_native_manual", Path: "/", MaxAge: -1, Secure: !a.cfg.DevHTTP, SameSite: http.SameSiteStrictMode})
+}
+
+func (n nativeProfile) clear(c *http.Client, s Service) {
+	clearNativeSession(c, s)
+	if n.sessionCookie != "" {
+		u, _ := url.Parse(s.UpstreamURL + "/")
+		c.Jar.SetCookies(u, []*http.Cookie{{Name: n.sessionCookie, Path: "/", MaxAge: -1}})
+	}
 }

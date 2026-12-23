@@ -7,7 +7,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"io"
 	"math/big"
 	"net/http"
@@ -18,9 +17,6 @@ import (
 	"time"
 	"unicode/utf16"
 )
-
-type tplinkAdapter struct{}
-type xiaomiAdapter struct{}
 
 type tplinkResponse struct {
 	Code *int   `json:"error_code"`
@@ -100,100 +96,6 @@ func tplinkPassword(password, salt, alphabet string) string {
 	return output.String()
 }
 
-func (tplinkAdapter) Login(ctx context.Context, c *http.Client, s Service, cred Credentials) error {
-	page, err := publicDeviceText(ctx, c, s, "/login.htm")
-	if err != nil {
-		return err
-	}
-	if !strings.Contains(page, `data-interface-type="SLP"`) || !strings.Contains(page, "orgAuthPwd") {
-		return errNativeProtocol
-	}
-	source, err := publicDeviceText(ctx, c, s, "/web-static/js/su/su.js")
-	if err != nil {
-		return err
-	}
-	salt, alphabet, err := tplinkProtocol(source)
-	if err != nil {
-		return err
-	}
-	user := strings.ReplaceAll(url.QueryEscape(cred.Username), "+", "%20")
-	r, _ := http.NewRequestWithContext(ctx, "POST", s.UpstreamURL+"/", nil)
-	resp, err := nativeJSONCall(r, c, map[string]any{"method": "do", "login": map[string]string{"username": user, "password": tplinkPassword(cred.Password, salt, alphabet)}})
-	if err != nil {
-		return err
-	}
-	if resp.StatusCode == 429 {
-		finish(resp)
-		return errNativeRateLimit
-	}
-	var result tplinkResponse
-	if err := nativeJSON(resp, &result); err != nil {
-		return err
-	}
-	if result.Code == nil {
-		return errNativeProtocol
-	}
-	if *result.Code == -40402 {
-		return errNativeInteractive
-	}
-	if *result.Code == -40404 || *result.Code == -40406 || *result.Code == -40407 || *result.Code == -40408 {
-		return errNativeRateLimit
-	}
-	if *result.Code != 0 {
-		return errLogin
-	}
-	if !nativeTokenPattern.MatchString(result.Stok) {
-		return errNativeProtocol
-	}
-	saveNativeSession(c, s, nativeAuth{Token: result.Stok, Username: cred.Username})
-	return nil
-}
-
-func (tplinkAdapter) Check(ctx context.Context, c *http.Client, s Service) error {
-	auth := nativeSession(c, s)
-	if auth.Token == "" {
-		return errNeedsLogin
-	}
-	r, _ := http.NewRequestWithContext(ctx, "POST", s.UpstreamURL+"/stok="+auth.Token+"/ds", nil)
-	resp, err := nativeJSONCall(r, c, map[string]any{"method": "get", "firmware": map[string]string{"name": "config"}})
-	if err != nil {
-		return err
-	}
-	var result tplinkResponse
-	status := resp.StatusCode
-	if err := nativeJSON(resp, &result); err != nil {
-		return err
-	}
-	if result.Code == nil {
-		return errNativeProtocol
-	}
-	if status == 401 || *result.Code == -40401 || *result.Code == -40403 {
-		return errNeedsLogin
-	}
-	if *result.Code == -40404 || *result.Code == -40408 {
-		return errNativeRateLimit
-	}
-	if status != 200 || *result.Code != 0 {
-		return fmt.Errorf("TP-Link 会话检查失败")
-	}
-	return nil
-}
-func (tplinkAdapter) Logout(_ context.Context, c *http.Client, s Service) error {
-	clearNativeSession(c, s)
-	return nil
-}
-func (tplinkAdapter) Expired(resp *http.Response) bool {
-	if resp.StatusCode == 401 {
-		return true
-	}
-	if resp.StatusCode != 200 || resp.Request == nil || !strings.HasSuffix(resp.Request.URL.Path, "/ds") {
-		return false
-	}
-	b := responsePrefix(resp, 2048)
-	code := regexp.MustCompile(`"error_code"\s*:\s*(-?\d+)`).FindSubmatch(b)
-	return len(code) == 2 && (string(code[1]) == "-40401" || string(code[1]) == "-40403")
-}
-
 func xiaomiPassword(password, key, nonce string, sha256Mode bool) string {
 	if sha256Mode {
 		inner := sha256.Sum256([]byte(password + key))
@@ -203,103 +105,6 @@ func xiaomiPassword(password, key, nonce string, sha256Mode bool) string {
 	inner := sha1.Sum([]byte(password + key))
 	outer := sha1.Sum([]byte(nonce + hex.EncodeToString(inner[:])))
 	return hex.EncodeToString(outer[:])
-}
-
-func (xiaomiAdapter) Login(ctx context.Context, c *http.Client, s Service, cred Credentials) error {
-	if cred.Username != "admin" {
-		return fmt.Errorf("小米路由器的原生 Web 账号固定为 admin")
-	}
-	page, err := publicDeviceText(ctx, c, s, "/cgi-bin/luci/web")
-	if err != nil {
-		return err
-	}
-	mode, key, device := xiaomiModePattern.FindStringSubmatch(page), xiaomiKeyPattern.FindStringSubmatch(page), xiaomiDevicePattern.FindStringSubmatch(page)
-	if len(mode) != 2 || len(key) != 2 || len(device) != 2 || !strings.Contains(page, "/cgi-bin/luci/api/xqsystem/login") {
-		return errNativeProtocol
-	}
-	random, err := rand.Int(rand.Reader, big.NewInt(10000))
-	if err != nil {
-		return errNativeProtocol
-	}
-	nonce := "0_" + device[1] + "_" + strconv.FormatInt(time.Now().Unix(), 10) + "_" + random.String()
-	resp, err := call(ctx, c, "POST", s.UpstreamURL+"/cgi-bin/luci/api/xqsystem/login", url.Values{"username": {"admin"}, "password": {xiaomiPassword(cred.Password, key[1], nonce, mode[1] == "1")}, "logtype": {"2"}, "nonce": {nonce}})
-	if err != nil {
-		return err
-	}
-	if resp.StatusCode == 429 {
-		finish(resp)
-		return errNativeRateLimit
-	}
-	if resp.StatusCode != 200 {
-		finish(resp)
-		return errLogin
-	}
-	var result xiaomiResponse
-	if err := nativeJSON(resp, &result); err != nil {
-		return err
-	}
-	if result.Code == nil {
-		return errNativeProtocol
-	}
-	if *result.Code != 0 {
-		return errLogin
-	}
-	if !nativeTokenPattern.MatchString(result.Token) {
-		return errNativeProtocol
-	}
-	if _, err := xiaomiReturnPath(result.URL, s); err != nil {
-		return err
-	}
-	saveNativeSession(c, s, nativeAuth{Token: result.Token, Username: "admin"})
-	return nil
-}
-
-func (xiaomiAdapter) Check(ctx context.Context, c *http.Client, s Service) error {
-	auth := nativeSession(c, s)
-	if auth.Token == "" {
-		return errNeedsLogin
-	}
-	resp, err := call(ctx, c, "GET", s.UpstreamURL+"/cgi-bin/luci/;stok="+auth.Token+"/api/xqsystem/status", nil)
-	if err != nil {
-		return err
-	}
-	if resp.StatusCode == 401 {
-		finish(resp)
-		return errNeedsLogin
-	}
-	if resp.StatusCode != 200 {
-		finish(resp)
-		return fmt.Errorf("小米路由器会话检查失败")
-	}
-	var result xiaomiResponse
-	if err := nativeJSON(resp, &result); err != nil {
-		return err
-	}
-	if result.Code == nil {
-		return errNativeProtocol
-	}
-	if *result.Code == 401 || *result.Code == 403 {
-		return errNeedsLogin
-	}
-	if *result.Code != 0 {
-		return fmt.Errorf("小米路由器会话检查失败")
-	}
-	return nil
-}
-func (xiaomiAdapter) Logout(_ context.Context, c *http.Client, s Service) error {
-	clearNativeSession(c, s)
-	return nil
-}
-func (xiaomiAdapter) Expired(resp *http.Response) bool {
-	if resp.StatusCode == 401 {
-		return true
-	}
-	if resp.Request == nil || !strings.Contains(resp.Request.URL.Path, "/api/") || resp.StatusCode != 200 {
-		return false
-	}
-	b := responsePrefix(resp, 2048)
-	code := regexp.MustCompile(`"code"\s*:\s*(\d+)`).FindSubmatch(b)
-	return len(code) == 2 && (string(code[1]) == "401" || string(code[1]) == "403")
 }
 
 func xiaomiReturnPath(value string, s Service) (string, error) {
@@ -322,17 +127,12 @@ func xiaomiReturnPath(value string, s Service) (string, error) {
 	return u.String(), nil
 }
 
-const tplinkBootstrap = `
- if(config.authenticated)localStorage.setItem('token',marker);else remove.call(localStorage,'token');
- Storage.prototype.removeItem=function(key){remove.call(this,key);if(this===localStorage&&key==='token')logout();};
-`
-
-func tplinkBody(r *http.Request, b []byte, s Service, g *gatewaySession, info *nativeRequestInfo) []byte {
+func (a protocolAdapter) tplinkBody(r *http.Request, b []byte, s Service, g *gatewaySession, info *nativeRequestInfo) []byte {
 	var data map[string]json.RawMessage
 	if json.Unmarshal(b, &data) == nil {
 		var method string
 		_ = json.Unmarshal(data["method"], &method)
-		info.Login = r.URL.Path == "/" && method == "do" && data["login"] != nil
+		info.Login = r.URL.Path == a.Routes["login"] && method == "do" && data["login"] != nil
 		var system map[string]json.RawMessage
 		_ = json.Unmarshal(data["system"], &system)
 		info.Logout = method == "do" && system["logout"] != nil
@@ -402,37 +202,28 @@ func safeSLPRead(data map[string]json.RawMessage) bool {
 	return true
 }
 
-func init() {
+func slpProxy(a protocolAdapter) proxyHooks {
 	tplink := nativeProfile{
-		Bootstrap: tplinkBootstrap, Cache: cacheTPLinkStatic, MaskLocation: true,
-		Redirect:    func(path string) bool { return path == "/login.htm" || path == "/mobile_login.htm" },
-		InspectPath: func(path string) bool { return path == "/" || strings.HasSuffix(path, "/ds") },
-		Body:        tplinkBody, OnLogin: routerLoginParser(parseTPLinkLogin).capture,
+		Marker: a.marker, Cache: cacheTPLinkStatic, MaskLocation: true,
+		Redirect:    func(path string) bool { return path == a.Routes["page"] || path == "/mobile_login.htm" },
+		InspectPath: func(path string) bool { return path == a.Routes["login"] || strings.HasSuffix(path, "/ds") },
+		Body:        a.tplinkBody, OnLogin: routerLoginParser(parseTPLinkLogin).capture,
 	}
-	registerPlugin(devicePlugin{
-		Info: pluginInfo{ID: "tplink", Label: "TP-Link", Mode: modeAuto, Icon: "network", Entry: "/", Description: "网络与路由配置管理",
-			Options: []pluginOption{{Key: "tplink-protocol", Label: "TP-Link 快速登录协议", Hint: "支持 TL-R479G+、TL-ER3229G、TL-AC200；相同协议共用适配。", Choices: []pluginChoice{{Value: "slp", Label: "国内商用 SLP（路由器 / AC）"}}}},
-		},
-		Order: 80, Adapter: tplinkAdapter{}, Normalize: normalizeTPLink,
-		Proxy: tplink.hooks(proxyHooks{ManualEntry: "/login.htm", Apply: routerAuth, CanRetry: safeDeviceRequest}),
-	})
+	return tplink.hooks(proxyHooks{ManualEntry: a.Routes["page"], CanRetry: safeDeviceRequest})
+}
+func miProxy(a protocolAdapter) proxyHooks {
 	xiaomi := nativeProfile{
 		Redirect: func(path string) bool {
-			return path == "/" || path == "/cgi-bin/luci/web" || path == "/cgi-bin/luci/web/home"
+			return path == "/" || path == a.Routes["page"] || path == "/cgi-bin/luci/web/home"
 		},
 		Classify: func(r *http.Request, info *nativeRequestInfo) {
-			info.Login = r.Method == "POST" && r.URL.Path == "/cgi-bin/luci/api/xqsystem/login"
+			info.Login = r.Method == "POST" && r.URL.Path == a.Routes["login"]
 			info.Logout = strings.HasSuffix(r.URL.Path, "/web/logout") || strings.HasSuffix(r.URL.Path, "/api/xqsystem/logout")
 		},
 		OnLogin: routerLoginParser(parseXiaomiLogin).capture, MaskBody: true, MaskLocation: true,
 	}
-	registerPlugin(devicePlugin{
-		Info:  pluginInfo{ID: "xiaomi", Label: "小米路由器", Mode: modeAuto, Icon: "network", Entry: "/cgi-bin/luci/;stok=" + nativeBrowserMarker + "/web/home", FixedUser: "admin", Description: "网络与路由配置管理"},
-		Order: 90, Adapter: xiaomiAdapter{},
-		Proxy: xiaomi.hooks(proxyHooks{ManualEntry: "/cgi-bin/luci/web", Apply: routerAuth, CanRetry: safeRequest}),
-	})
+	return xiaomi.hooks(proxyHooks{ManualEntry: a.Routes["page"], Apply: routerAuth, CanRetry: safeRequest})
 }
-
 func normalizeTPLink(s *Service, u *url.URL) error {
 	if u.Path == "/login.htm" {
 		u.Path = ""
@@ -481,4 +272,36 @@ func parseXiaomiLogin(b []byte, s Service, envelope map[string]json.RawMessage) 
 	envelope["url"], _ = json.Marshal(path)
 
 	return auth, nil
+}
+
+func (a protocolAdapter) routerChallenge(ctx context.Context, c *http.Client, s Service, cred Credentials, op, path string) (map[string]any, error) {
+	text, err := publicDeviceText(ctx, recipeClient(c), s, path)
+	if err != nil {
+		return nil, err
+	}
+	if a.Bridge == "slp" {
+		if op == "slp-page" {
+			return map[string]any{"supported": strings.Contains(text, `data-interface-type="SLP"`) && strings.Contains(text, "orgAuthPwd")}, nil
+		}
+		if op == "slp-parameters" {
+			salt, alphabet, err := tplinkProtocol(text)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"username": strings.ReplaceAll(url.QueryEscape(cred.Username), "+", "%20"), "password": tplinkPassword(cred.Password, salt, alphabet)}, nil
+		}
+	}
+	if a.Bridge != "luci-stok" || op != "mi-challenge" {
+		return nil, errLuaRun
+	}
+	mode, key, device := xiaomiModePattern.FindStringSubmatch(text), xiaomiKeyPattern.FindStringSubmatch(text), xiaomiDevicePattern.FindStringSubmatch(text)
+	if len(mode) != 2 || len(key) != 2 || len(device) != 2 || !strings.Contains(text, a.Routes["login"]) {
+		return nil, errNativeProtocol
+	}
+	random, err := rand.Int(rand.Reader, big.NewInt(10000))
+	if err != nil {
+		return nil, errNativeProtocol
+	}
+	nonce := "0_" + device[1] + "_" + strconv.FormatInt(time.Now().Unix(), 10) + "_" + random.String()
+	return map[string]any{"nonce": nonce, "password": xiaomiPassword(cred.Password, key[1], nonce, mode[1] == "1")}, nil
 }

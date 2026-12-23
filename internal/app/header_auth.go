@@ -16,39 +16,21 @@ import (
 type headerAdapter struct{ management bool }
 
 func (h headerAdapter) Login(_ context.Context, c *http.Client, s Service, cred Credentials) error {
-	if cred.Password == "" || strings.ContainsAny(cred.Password, "\r\n") && h.management {
+	if cred.Password == "" {
 		return errLogin
 	}
-	header := "Bearer " + strings.TrimSpace(cred.Password)
-	if !h.management {
-		if cred.Username == "" || strings.Contains(cred.Username, ":") {
-			return errors.New("Basic Auth 用户名不能为空或包含冒号")
-		}
-		header = "Basic " + base64.StdEncoding.EncodeToString([]byte(cred.Username+":"+cred.Password))
+	if cred.Username == "" || strings.Contains(cred.Username, ":") {
+		return errors.New("Basic Auth 用户名不能为空或包含冒号")
 	}
+	header := "Basic " + base64.StdEncoding.EncodeToString([]byte(cred.Username+":"+cred.Password))
 	saveNativeSession(c, s, nativeAuth{Token: header})
 	return nil
 }
 
 func (h headerAdapter) Check(ctx context.Context, c *http.Client, s Service) error {
-	value := nativeSession(c, s).Token
-	if value == "" {
-		return errNeedsLogin
-	}
-	path := s.EntryPath
-	if h.management {
-		path = "/v8/management/config"
-	}
-	r, err := http.NewRequestWithContext(ctx, "GET", s.UpstreamURL+path, nil)
+	resp, err := requestHeader(ctx, c, s, s.EntryPath)
 	if err != nil {
-		return errNativeProtocol
-	}
-	r.Header.Set("Authorization", value)
-	probe := *c
-	probe.Jar = nil
-	resp, err := probe.Do(r)
-	if err != nil {
-		return connectionError(err)
+		return err
 	}
 	defer finish(resp)
 	if resp.StatusCode == 401 || resp.StatusCode == 403 {
@@ -57,13 +39,40 @@ func (h headerAdapter) Check(ctx context.Context, c *http.Client, s Service) err
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return errNativeProtocol
 	}
-	if h.management {
-		var obj map[string]json.RawMessage
-		if json.NewDecoder(http.MaxBytesReader(nil, resp.Body, 16<<20)).Decode(&obj) != nil || obj == nil {
-			return errNativeProtocol
-		}
-	}
 	return nil
+}
+
+func requestHeader(ctx context.Context, c *http.Client, s Service, path string) (*http.Response, error) {
+	value := nativeSession(c, s).Token
+	if value == "" {
+		return nil, errNeedsLogin
+	}
+	r, err := http.NewRequestWithContext(ctx, "GET", s.UpstreamURL+path, nil)
+	if err != nil {
+		return nil, errNativeProtocol
+	}
+	r.Header.Set("Authorization", value)
+	probe := *c
+	probe.Jar = nil
+	resp, err := probe.Do(r)
+	if err != nil {
+		return nil, connectionError(err)
+	}
+	return resp, nil
+}
+
+// Never send CPA configuration (which may include secrets) into the VM.
+func managementStatus(ctx context.Context, c *http.Client, s Service, path string) (map[string]any, error) {
+	probe := recipeClient(c)
+	probe.Jar = c.Jar // requestHeader reads the session, then strips cookies for the request
+	resp, err := requestHeader(ctx, probe, s, path)
+	if err != nil {
+		return nil, err
+	}
+	defer finish(resp)
+	var obj map[string]json.RawMessage
+	valid := resp.StatusCode >= 200 && resp.StatusCode < 300 && json.NewDecoder(http.MaxBytesReader(nil, resp.Body, 16<<20)).Decode(&obj) == nil && obj != nil
+	return map[string]any{"status": resp.StatusCode, "valid": valid}, nil
 }
 func (headerAdapter) Logout(_ context.Context, c *http.Client, s Service) error {
 	saveNativeSession(c, s, nativeAuth{})
@@ -184,6 +193,8 @@ func init() {
 		Info:  pluginInfo{ID: "basic", NoUserColon: true, Label: "HTTP Basic Auth", Icon: "lock", Mode: modeAuto, Entry: "/", Hint: "工作台会向此设备发送 HTTP Basic 认证信息。建议使用 HTTPS，并将入口路径设为需要认证的页面。"},
 		Order: 110, Adapter: basicAuth, Proxy: basic,
 	})
+}
+func managementProxy() proxyHooks {
 	cpa := webProxyHooks()
 	management := headerAdapter{management: true}
 	cpa.Apply = management.apply
@@ -198,8 +209,5 @@ func init() {
 		bridgeCPA(resp, g)
 		return nil
 	}
-	registerPlugin(devicePlugin{
-		Info:  pluginInfo{ID: "cpa", Label: "CLIProxyAPI", Icon: "server", Mode: modeAuto, Entry: "/management.html", FixedUser: "management", SecretLabel: "管理密钥", Hint: "填写服务根地址，默认打开 /management.html。管理密钥仅由服务器发送给管理接口。"},
-		Order: 100, Adapter: management, Proxy: cpa,
-	})
+	return cpa
 }

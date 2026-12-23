@@ -89,7 +89,7 @@ func TestLuCIChallengeNeverSubmitsStoredPassword(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Transport.(*http.Transport).CloseIdleConnections()
-	err = (luciAdapter{}).Login(context.Background(), c, s, Credentials{"root", "secret"})
+	err = a.store.registry()["openwrt"].Adapter.Login(context.Background(), c, s, Credentials{"root", "secret"})
 	if err == nil || posts.Load() != 0 {
 		t.Fatal("MFA form auto submitted")
 	}

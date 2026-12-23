@@ -1,11 +1,9 @@
 package app
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -13,7 +11,6 @@ import (
 
 // BliKVM 3 uses the /api/v1 API and an HttpOnly session cookie. The native
 // page restores its own account and permissions through /auth/me.
-type blikvmAdapter struct{}
 
 const blikvmSessionCookie = "blikvm_session"
 const blikvmAPI = "/api/v1"
@@ -38,16 +35,6 @@ type blikvmResponse struct {
 	} `json:"data"`
 }
 
-func blikvmRead(resp *http.Response) (blikvmResponse, error) {
-	defer resp.Body.Close()
-	var result blikvmResponse
-	b, err := io.ReadAll(io.LimitReader(resp.Body, (64<<10)+1))
-	if err != nil || len(b) > 64<<10 || json.Unmarshal(b, &result) != nil || result.OK == nil {
-		return result, errBliProtocol
-	}
-	return result, nil
-}
-
 func blikvmCookie(c *http.Client, s Service) *http.Cookie {
 	u, _ := url.Parse(s.UpstreamURL + "/")
 	for _, cookie := range c.Jar.Cookies(u) {
@@ -61,106 +48,6 @@ func blikvmCookie(c *http.Client, s Service) *http.Cookie {
 func clearBlikvmSession(c *http.Client, s Service) {
 	u, _ := url.Parse(s.UpstreamURL + "/")
 	c.Jar.SetCookies(u, []*http.Cookie{{Name: blikvmSessionCookie, Path: "/", MaxAge: -1}})
-}
-
-func (blikvmAdapter) Login(ctx context.Context, c *http.Client, s Service, cred Credentials) error {
-	// Check the public protocol and TLS before sending a password. Per-account
-	// 2FA is interactive; a rejected password or OTP is never resubmitted here.
-	preflight, err := call(ctx, c, "GET", s.UpstreamURL+blikvmAPI+"/auth/state", nil)
-	if err != nil {
-		return err
-	}
-	if preflight.StatusCode == http.StatusTooManyRequests {
-		finish(preflight)
-		return errBliRateLimit
-	}
-	if preflight.StatusCode != http.StatusOK {
-		finish(preflight)
-		return errBliProtocol
-	}
-	state, err := blikvmRead(preflight)
-	if err != nil || !*state.OK || state.Data.Enabled == nil {
-		return errBliProtocol
-	}
-	if !*state.Data.Enabled {
-		return nil
-	}
-	clearBlikvmSession(c, s)
-	body, _ := json.Marshal(struct {
-		Username       string `json:"username"`
-		Password       string `json:"password"`
-		RememberDevice bool   `json:"rememberDevice"`
-	}{cred.Username, cred.Password, false})
-	r, err := http.NewRequestWithContext(ctx, "POST", s.UpstreamURL+blikvmAPI+"/auth/login", bytes.NewReader(body))
-	if err != nil {
-		return errBliProtocol
-	}
-	r.Header.Set("Content-Type", "application/json")
-	r.Header.Set("Origin", s.UpstreamURL)
-	resp, err := c.Do(r)
-	if err != nil {
-		return connectionError(err)
-	}
-	if resp.StatusCode == http.StatusTooManyRequests {
-		finish(resp)
-		return errBliRateLimit
-	}
-	status := resp.StatusCode
-	data, err := blikvmRead(resp)
-	if err != nil {
-		clearBlikvmSession(c, s)
-		return err
-	}
-	if status != http.StatusOK || !*data.OK {
-		clearBlikvmSession(c, s)
-		if strings.Contains(strings.ToLower(data.Error), "2fa") {
-			return errBliInteractive
-		}
-		return errLogin
-	}
-	if data.Data.User.Username != cred.Username || blikvmCookie(c, s) == nil {
-		clearBlikvmSession(c, s)
-		return errBliProtocol
-	}
-	return nil
-}
-
-func (blikvmAdapter) Check(ctx context.Context, c *http.Client, s Service) error {
-	resp, err := call(ctx, c, "GET", s.UpstreamURL+blikvmAPI+"/auth/me", nil)
-	if err != nil {
-		return err
-	}
-	if resp.StatusCode == http.StatusUnauthorized {
-		finish(resp)
-		return errNeedsLogin
-	}
-	if resp.StatusCode == http.StatusTooManyRequests {
-		finish(resp)
-		return errBliRateLimit
-	}
-	if resp.StatusCode != http.StatusOK {
-		finish(resp)
-		return errors.New("BliKVM 会话检查失败")
-	}
-	data, err := blikvmRead(resp)
-	if err != nil {
-		return err
-	}
-	if !*data.OK || data.Data.Username == "" && (data.Data.AuthEnabled == nil || *data.Data.AuthEnabled) {
-		return errBliProtocol
-	}
-	return nil
-}
-
-func (blikvmAdapter) Expired(resp *http.Response) bool {
-	return resp.StatusCode == http.StatusUnauthorized && resp.Request.URL.Path != blikvmAPI+"/auth/login" && resp.Request.URL.Path != blikvmAPI+"/auth/logout"
-}
-
-func (blikvmAdapter) Logout(_ context.Context, c *http.Client, s Service) error {
-	// Portal revocation and connection tests only discard this gateway's cookie.
-	// An explicit logout in the native page is still forwarded to the device.
-	clearBlikvmSession(c, s)
-	return nil
 }
 
 func applyBlikvmAuth(r *http.Request) {
@@ -228,7 +115,11 @@ func (a *App) prepareBlikvmPage(ctx context.Context, s Service, g *gatewaySessio
 	if blikvmCookie(c, s) == nil {
 		return nil
 	}
-	err = (blikvmAdapter{}).Check(ctx, c, s)
+	p := a.store.registry()[s.Type]
+	if p == nil || p.Adapter == nil {
+		return errPluginUnavailable
+	}
+	err = p.Adapter.Check(ctx, c, s)
 	if errors.Is(err, errNeedsLogin) {
 		clearBlikvmSession(c, s)
 		return nil
@@ -239,31 +130,27 @@ func (a *App) prepareBlikvmPage(ctx context.Context, s Service, g *gatewaySessio
 	return err
 }
 
-func init() {
-	registerPlugin(devicePlugin{
-		Info:  pluginInfo{ID: "blikvm", Label: "BliKVM", Mode: modeAuto, Icon: "monitor", Entry: "/", Description: "远程画面与键鼠控制"},
-		Order: 30, Adapter: blikvmAdapter{},
-		Proxy: proxyHooks{
-			ManualEntry: "/", Clear: clearBlikvmSession, PrivateCookie: blikvmSessionCookie,
-			CanRetry: safeRequest,
-			IsLogout: func(r *http.Request) bool { return r.Method == "POST" && r.URL.Path == blikvmAPI+"/auth/logout" },
-			Apply:    func(r *http.Request, _ Service, _ *gatewaySession) { applyBlikvmAuth(r) },
-			Capture:  captureBlikvmResponse,
-			Prepare:  prepareBlikvmRequest,
-			Rewrite: func(r *http.Request) {
-				r.Header.Del("Username")
-				if r.URL.Path == blikvmAPI+"/auth/login" || r.URL.Path == blikvmAPI+"/auth/logout" {
-					r.Header.Set("Accept-Encoding", "identity")
-				}
-			},
-			Modify: func(resp *http.Response, _ Service, _ *gatewaySession, _ string) error {
-				if strings.HasPrefix(resp.Request.URL.Path, blikvmAPI+"/auth/") {
-					resp.Header.Set("Cache-Control", "no-store")
-				}
-				return nil
-			},
+func bliProxy() proxyHooks {
+	return proxyHooks{
+		ManualEntry: "/", Clear: clearBlikvmSession, PrivateCookie: blikvmSessionCookie,
+		CanRetry: safeRequest,
+		IsLogout: func(r *http.Request) bool { return r.Method == "POST" && r.URL.Path == blikvmAPI+"/auth/logout" },
+		Apply:    func(r *http.Request, _ Service, _ *gatewaySession) { applyBlikvmAuth(r) },
+		Capture:  captureBlikvmResponse,
+		Prepare:  prepareBlikvmRequest,
+		Rewrite: func(r *http.Request) {
+			r.Header.Del("Username")
+			if r.URL.Path == blikvmAPI+"/auth/login" || r.URL.Path == blikvmAPI+"/auth/logout" {
+				r.Header.Set("Accept-Encoding", "identity")
+			}
 		},
-	})
+		Modify: func(resp *http.Response, _ Service, _ *gatewaySession, _ string) error {
+			if strings.HasPrefix(resp.Request.URL.Path, blikvmAPI+"/auth/") {
+				resp.Header.Set("Cache-Control", "no-store")
+			}
+			return nil
+		},
+	}
 }
 
 func prepareBlikvmRequest(a *App, w http.ResponseWriter, r *http.Request, s Service, g *gatewaySession) (*http.Request, error) {

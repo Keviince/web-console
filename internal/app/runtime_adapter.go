@@ -14,16 +14,17 @@ import (
 // A manifest describes a bounded sequence of operations on the configured
 // device. Only Lua hooks can compute custom fields. The host owns all I/O.
 type pluginManifest struct {
-	SchemaVersion int         `json:"schemaVersion"`
-	ID            string      `json:"id"`
-	Version       string      `json:"version"`
-	Label         string      `json:"label"`
-	Icon          string      `json:"icon"`
-	Entry         string      `json:"entry"`
-	Description   string      `json:"description,omitempty"`
-	Hint          string      `json:"hint,omitempty"`
-	FixedUser     string      `json:"fixedUser,omitempty"`
-	Auth          loginRecipe `json:"auth"`
+	SchemaVersion int           `json:"schemaVersion"`
+	ID            string        `json:"id"`
+	Version       string        `json:"version"`
+	Label         string        `json:"label"`
+	Icon          string        `json:"icon"`
+	Entry         string        `json:"entry"`
+	Description   string        `json:"description,omitempty"`
+	Hint          string        `json:"hint,omitempty"`
+	FixedUser     string        `json:"fixedUser,omitempty"`
+	Protocol      *protocolSpec `json:"protocol,omitempty"`
+	Auth          loginRecipe   `json:"auth"`
 }
 
 type loginRecipe struct {
@@ -53,7 +54,10 @@ func validRecipePath(raw string) bool {
 }
 
 func (m pluginManifest) compile() (*devicePlugin, error) {
-	if m.SchemaVersion != 1 || !pluginKey.MatchString(m.ID) || !strings.HasPrefix(m.ID, "custom-") || len(m.ID) <= len("custom-") || plugins[m.ID] != nil {
+	if !pluginKey.MatchString(m.ID) || builtins[m.ID] != nil {
+		return nil, errors.New("插件 ID 无效或与内置类型冲突")
+	}
+	if m.SchemaVersion != 2 && (m.SchemaVersion != 1 || m.Protocol != nil || !customID(m.ID)) {
 		return nil, errors.New("插件须使用 schemaVersion 1 和 custom- 开头的唯一小写 ID")
 	}
 	if !recipeVersion.MatchString(m.Version) || strings.TrimSpace(m.Label) == "" || len(m.Label) > 90 || len(m.Description) > 360 || len(m.Hint) > 600 || len(m.FixedUser) > 128 || strings.ContainsAny(m.FixedUser, "\r\n") {
@@ -63,6 +67,9 @@ func (m pluginManifest) compile() (*devicePlugin, error) {
 	case "monitor", "network", "server", "lock", "link":
 	default:
 		return nil, errors.New("不支持的插件图标")
+	}
+	if m.SchemaVersion == 2 {
+		return m.compileProtocol()
 	}
 	// Entry may contain a hash route. Only bare local paths may receive
 	// credentials or be used for automated session checks.

@@ -624,7 +624,13 @@ export default function App() {
         </Modal>
       )}
       {managing && (
-        <PluginManager api={api} devices={services} refresh={refreshPlugins} close={() => setManaging(false)} />
+        <PluginManager
+          api={api}
+          catalog={plugins}
+          devices={services}
+          refresh={refreshPlugins}
+          close={() => setManaging(false)}
+        />
       )}
       {help && (
         <Modal title="使用你的设备工作台" close={() => setHelp(false)}>

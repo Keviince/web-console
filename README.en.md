@@ -35,7 +35,7 @@ Built for personal homelabs and self-hosted setups, it brings scattered manageme
 
 ## 🧩 Supported devices
 
-Open **设备插件** in the portal to upload a JSON definition or a Lua script. Confirm installation to use it immediately without rebuilding or restarting the server. Only install reviewed scripts because the login hook receives the device credentials. See the [runtime plugin guide](docs/runtime-plugins.md) and the [built-in Go plugin guide](docs/device-plugins.md) (both in Chinese).
+HTTP Basic Auth, manual proxy and plain links remain built in. The [ten device packages](internal/app/devices) are installed once. Open **设备插件** in the portal to export, update, disable, uninstall or restore them. Earlier JSON and Lua definitions remain supported. Confirm installation to use it immediately without rebuilding or restarting the server. Only install reviewed scripts because the login hook receives the device credentials. See the [runtime plugin guide](docs/runtime-plugins.md) and the [built-in Go plugin guide](docs/device-plugins.md) (both in Chinese).
 
 | Category | Devices / platforms | Access method |
 | --- | --- | --- |

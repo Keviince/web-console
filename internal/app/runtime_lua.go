@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	lua "github.com/arnodel/golua/runtime"
@@ -43,13 +44,16 @@ func bindTransform(vm *lua.Runtime, env *lua.Table, name string, transform func(
 // Every invocation gets a fresh VM. Never log or return Lua errors: a script
 // can include a credential in its error message or traceback.
 func (a loginRecipe) runScript(stage string, args ...any) (out any, err error) {
+	return a.runModule(false, stage, args...)
+}
+func (a loginRecipe) runModule(v2 bool, stage string, args ...any) (out any, err error) {
 	if !lua.QuotasAvailable || len(a.Script) == 0 || len(a.Script) > 16<<10 || strings.ContainsRune(a.Script, 0) {
 		return nil, errors.New("Lua 需要启用资源限制，脚本须为 1 至 16384 字节的文本")
 	}
 	select {
 	case luaSlots <- struct{}{}:
 		defer func() { <-luaSlots }()
-	default:
+	case <-time.After(2 * time.Second):
 		return nil, errors.New("插件脚本繁忙，请稍后重试")
 	}
 	defer func() {
@@ -69,6 +73,9 @@ func (a loginRecipe) runScript(stage string, args ...any) (out any, err error) {
 			return hex.EncodeToString(sum[:])
 		})
 		bindTransform(vm, env, "base64", func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) })
+		if v2 {
+			bindPredicates(vm, env)
+		}
 		chunk, compileErr := vm.CompileAndLoadLuaChunk("plugin", []byte(a.Script), lua.TableValue(env))
 		if compileErr != nil {
 			return errLuaRun
@@ -81,7 +88,11 @@ func (a loginRecipe) runScript(stage string, args ...any) (out any, err error) {
 		if !ok {
 			return errLuaContract
 		}
-		for _, name := range []string{"login", "check", "token"} {
+		required := []string{"login", "check", "token"}
+		if v2 {
+			required = []string{"login", "check", "logout", "expired"}
+		}
+		for _, name := range required {
 			if name == "token" && a.SessionCookie != "" {
 				continue
 			}
@@ -91,6 +102,13 @@ func (a loginRecipe) runScript(stage string, args ...any) (out any, err error) {
 		}
 		// Check the module shape without credentials or network on upload.
 		if stage == "" {
+			if v2 {
+				available := map[string]bool{}
+				for _, name := range []string{"before_request", "after_response", "bootstrap", "detect"} {
+					_, available[name] = table.Get(lua.StringValue(name)).TryClosure()
+				}
+				out = available
+			}
 			return nil
 		}
 		inputs := make([]lua.Value, 0, len(args))
@@ -104,6 +122,22 @@ func (a loginRecipe) runScript(stage string, args ...any) (out any, err error) {
 		value, callErr := lua.Call1(vm.MainThread(), table.Get(lua.StringValue(stage)), inputs...)
 		if callErr != nil {
 			return errLuaRun
+		}
+		if v2 {
+			if stage == "expired" {
+				b, ok := value.TryBool()
+				if !ok {
+					return errLuaRun
+				}
+				out = b
+				return nil
+			}
+			result, err := decodeAction(value)
+			if err != nil {
+				return err
+			}
+			out = result
+			return nil
 		}
 		switch stage {
 		case "login":
@@ -132,6 +166,9 @@ func (a loginRecipe) runScript(stage string, args ...any) (out any, err error) {
 	if status == nil || status.Status() == lua.StatusKilled {
 		return nil, errLuaQuota
 	}
+	if runErr == errLuaContract && v2 {
+		return nil, errors.New("协议脚本必须提供 login、check、expired 和 logout 函数")
+	}
 	if runErr != nil || status.Status() != lua.StatusDone {
 		switch runErr {
 		case errLuaContract, errLogin:
@@ -156,6 +193,8 @@ func scriptInput(vm *lua.Runtime, data any, depth int) (lua.Value, error) {
 		return lua.StringValue(v), nil
 	case bool:
 		return lua.BoolValue(v), nil
+	case int:
+		return lua.IntValue(int64(v)), nil
 	case float64:
 		if float64(int64(v)) == v {
 			return lua.IntValue(int64(v)), nil

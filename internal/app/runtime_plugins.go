@@ -2,9 +2,11 @@ package app
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 )
@@ -32,12 +34,15 @@ func (s *Store) loadPlugins() error {
         revision TEXT NOT NULL)`); err != nil {
 		return err
 	}
+	if err := s.seedDevices(); err != nil {
+		return err
+	}
 	rows, err := s.db.Query("SELECT id, manifest, enabled, revision FROM device_plugins")
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	snapshot := &pluginSnapshot{active: maps.Clone(plugins), installed: map[string]installedPlugin{}}
+	snapshot := &pluginSnapshot{active: maps.Clone(builtins), installed: map[string]installedPlugin{}}
 	for rows.Next() {
 		var id string
 		var raw []byte
@@ -69,6 +74,10 @@ func (a *App) runtimePluginAPI(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	collection := r.URL.Path == root
 	id := strings.TrimPrefix(r.URL.Path, root+"/")
+	if id == "defaults" && r.Method == "GET" {
+		jsonReply(w, 200, deviceDefaults)
+		return
+	}
 	if collection && r.Method == "GET" {
 		items := a.store.runtime.Load().installed
 		list := make([]installedPlugin, 0, len(items))
@@ -118,7 +127,7 @@ func (a *App) runtimePluginAPI(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, 405, "不支持的插件操作")
 		return
 	}
-	if !pluginKey.MatchString(id) || plugins[id] != nil {
+	if !pluginKey.MatchString(id) || builtins[id] != nil {
 		jsonError(w, 400, "插件 ID 无效或与内置插件冲突")
 		return
 	}
@@ -131,7 +140,13 @@ func (a *App) runtimePluginAPI(w http.ResponseWriter, r *http.Request) {
 			jsonError(w, 409, "此插件已安装，请确认后更新")
 			return
 		}
-		if len(current.installed) >= runtimePluginLimit {
+		count := 0
+		for key := range current.installed {
+			if customID(key) {
+				count++
+			}
+		}
+		if customID(id) && count >= runtimePluginLimit {
 			jsonError(w, 409, "已达到 64 个上传插件的上限")
 			return
 		}
@@ -161,7 +176,7 @@ func (a *App) runtimePluginAPI(w http.ResponseWriter, r *http.Request) {
 	if !deleting {
 		var p *devicePlugin
 		var err error
-		if r.Method == "POST" || r.Method == "PUT" {
+		if r.Method == "POST" || r.Method == "PUT" || item.Enabled {
 			p, err = item.Manifest.validateUpload()
 		} else {
 			p, err = item.Manifest.compile()
@@ -198,7 +213,8 @@ func (a *App) runtimePluginAPI(w http.ResponseWriter, r *http.Request) {
 		}
 		// A new definition must never silently inherit credentials for a
 		// different authentication flow or a newly chosen login endpoint.
-		if !exists || prior != item.Manifest.Auth || previous.Manifest.FixedUser != item.Manifest.FixedUser {
+		if !exists || prior != item.Manifest.Auth || previous.Manifest.FixedUser != item.Manifest.FixedUser ||
+			!reflect.DeepEqual(previous.Manifest.Protocol, item.Manifest.Protocol) {
 			jsonError(w, 409, "已关联设备的插件不能改写认证规则。请使用新 ID 安装，再编辑设备并重新输入凭据")
 			return
 		}
@@ -236,7 +252,17 @@ func (a *App) runtimePluginAPI(w http.ResponseWriter, r *http.Request) {
 
 func (m pluginManifest) validateUpload() (*devicePlugin, error) {
 	p, err := m.compile()
-	if err == nil && m.Auth.Type == "lua" {
+	if err == nil && m.SchemaVersion == 2 {
+		var hooks any
+		hooks, err = m.Auth.runModule(true, "")
+		if err == nil {
+			for _, name := range m.Protocol.Hooks {
+				if !hooks.(map[string]bool)[name] {
+					return nil, errors.New("缺少声明的 Lua 函数 " + name)
+				}
+			}
+		}
+	} else if err == nil && m.Auth.Type == "lua" {
 		_, err = m.Auth.runScript("")
 	}
 	return p, err

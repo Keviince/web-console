@@ -19,7 +19,7 @@
 .plugin-body {
   padding: 24px 28px;
   display: grid;
-  gap: 16px;
+  gap: 12px;
   font-size: 13px;
   line-height: 1.6;
   overflow-wrap: anywhere;
@@ -79,14 +79,15 @@
 .plugin-controls button {
   padding: 5px;
 }
-.plugin-controls button:last-child {
+.plugin-controls .remove-plugin {
   color: #ad5151;
 }
 .plugin-item {
   border-top: 1px solid var(--line);
-  padding-top: 14px;
+  padding-top: 12px;
 }
 .plugin-item h4 {
+  margin: 0 0 3px;
   font-size: 14px;
   font-weight: 600;
 }
@@ -161,4 +162,49 @@
 }
 .plugin-consent input {
   accent-color: var(--accent);
+}
+
+.plugin-meta,
+.plugin-list-heading {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.plugin-list-heading {
+  justify-content: space-between;
+}
+.plugin-meta > svg {
+  color: var(--accent);
+  flex: none;
+}
+.plugin-route {
+  display: contents;
+}
+.plugin-search {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font: inherit;
+  color: inherit;
+  background: white;
+  width: 100%;
+}
+.plugin-search:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.plugin-controls {
+  margin-left: auto;
+}
+.plugin-body .form-error {
+  margin: 0;
+}
+
+.plugin-body pre[aria-label] {
+  direction: ltr;
+  unicode-bidi: plaintext;
+}
+.plugin-body button,
+.plugin-body input {
+  scroll-margin-block: 88px;
 }

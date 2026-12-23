@@ -11,78 +11,54 @@ import (
 	"golang.org/x/net/html"
 )
 
-type luciAdapter struct{}
-
-func (luciAdapter) Login(ctx context.Context, c *http.Client, s Service, cred Credentials) error {
-	resp, err := call(ctx, c, "GET", s.UpstreamURL+"/cgi-bin/luci/", nil)
-	if err != nil {
-		return err
-	}
-	base := resp.Request.URL
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	resp.Body.Close()
-	if err != nil {
-		return errors.New("读取 LuCI 登录页面失败")
-	}
-	form, action, challenge, found := luciForm(body)
-	if challenge {
-		return errors.New("LuCI 要求验证码或二次验证，请手动登录")
-	}
-	if !found {
-		return errors.New("此 LuCI 登录页面不兼容自动登录，请手动登录")
-	}
-	form.Set("luci_username", cred.Username)
-	form.Set("luci_password", cred.Password)
-	u, err := url.Parse(action)
-	if err != nil {
-		return errors.New("LuCI 登录地址无效")
-	}
-	target := base.ResolveReference(u)
-	root, _ := url.Parse(s.UpstreamURL)
-	if target.Scheme != root.Scheme || target.Host != root.Host {
-		return errors.New("LuCI 登录地址不能指向其他主机")
-	}
-	resp, err = call(ctx, c, "POST", target.String(), form)
-	if err != nil {
-		return err
-	}
-	defer finish(resp)
-	if resp.StatusCode != 200 || resp.Header.Get("X-LuCI-Login-Required") == "yes" {
-		return errLogin
-	}
-	return (luciAdapter{}).Check(ctx, c, s)
+type loginForm struct {
+	target string
+	hidden url.Values
 }
-func (luciAdapter) Check(ctx context.Context, c *http.Client, s Service) error {
-	resp, err := call(ctx, c, "GET", s.UpstreamURL+"/cgi-bin/luci/", nil)
+
+func (f *loginForm) read(ctx context.Context, c *http.Client, s Service, path string) (map[string]any, error) {
+	resp, err := call(ctx, c, "GET", s.UpstreamURL+path, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer resp.Body.Close()
-	if resp.Header.Get("X-LuCI-Login-Required") == "yes" || resp.StatusCode == 401 {
-		return errNeedsLogin
+	body, err := io.ReadAll(io.LimitReader(resp.Body, (2<<20)+1))
+	if err != nil || len(body) > 2<<20 {
+		return nil, errNativeProtocol
 	}
-	if resp.StatusCode != 200 {
-		return errors.New("LuCI 登录检查失败")
+	fields, action, challenge, found := luciForm(body)
+	if found && !challenge {
+		u, err := url.Parse(action)
+		if err != nil {
+			return nil, errNativeProtocol
+		}
+		target := resp.Request.URL.ResolveReference(u)
+		root, _ := url.Parse(s.UpstreamURL)
+		if target.User != nil || target.Scheme != root.Scheme || target.Host != root.Host {
+			return nil, errors.New("LuCI 登录地址不能指向其他主机")
+		}
+		f.target, f.hidden = target.String(), fields
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	return map[string]any{"status": resp.StatusCode, "found": found, "challenge": challenge, "loginRequired": resp.Header.Get("X-LuCI-Login-Required") == "yes"}, nil
+}
+
+func (f *loginForm) submit(ctx context.Context, c *http.Client, cmd protocolAction) (map[string]any, error) {
+	if f.target == "" || f.hidden == nil {
+		return nil, errNativeProtocol
+	}
+	for _, name := range []string{"luci_username", "luci_password"} {
+		value, ok := cmd.Fields[name].(string)
+		if !ok {
+			return nil, errLuaRun
+		}
+		f.hidden.Set(name, value)
+	}
+	resp, err := call(ctx, c, "POST", f.target, f.hidden)
 	if err != nil {
-		return errors.New("读取 LuCI 状态失败")
+		return nil, err
 	}
-	_, _, _, found := luciForm(body)
-	if found {
-		return errNeedsLogin
-	}
-	return nil
-}
-func (luciAdapter) Logout(ctx context.Context, c *http.Client, s Service) error {
-	resp, err := call(ctx, c, "GET", s.UpstreamURL+"/cgi-bin/luci/admin/logout", nil)
-	if err == nil {
-		finish(resp)
-	}
-	return err
-}
-func (luciAdapter) Expired(r *http.Response) bool {
-	return r.StatusCode == 401 || r.Header.Get("X-LuCI-Login-Required") == "yes"
+	defer finish(resp)
+	return map[string]any{"status": resp.StatusCode, "loginRequired": resp.Header.Get("X-LuCI-Login-Required") == "yes"}, nil
 }
 
 // Only standard LuCI password forms are submitted; extra interactive fields are never guessed.
@@ -141,11 +117,4 @@ func luciForm(body []byte) (url.Values, string, bool, bool) {
 	}
 	visit(doc)
 	return result, action, challenge, result != nil
-}
-
-func init() {
-	registerPlugin(devicePlugin{
-		Info:  pluginInfo{ID: "openwrt", Label: "OpenWrt", Mode: modeAuto, Icon: "network", Entry: "/cgi-bin/luci/", Description: "网络与路由配置管理"},
-		Order: 50, Adapter: luciAdapter{}, Proxy: proxyHooks{CanRetry: safeRequest, Publish: publishAuthCookies},
-	})
 }

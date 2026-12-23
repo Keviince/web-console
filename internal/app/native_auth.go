@@ -53,10 +53,6 @@ func saveNativeSession(c *http.Client, s Service, auth nativeAuth) {
 
 func clearNativeSession(c *http.Client, s Service) {
 	saveNativeSession(c, s, nativeAuth{})
-	u, _ := url.Parse(s.UpstreamURL + "/")
-	if p := plugins[s.Type]; p != nil && p.Proxy.SessionCookie != "" {
-		c.Jar.SetCookies(u, []*http.Cookie{{Name: p.Proxy.SessionCookie, Path: "/", MaxAge: -1}})
-	}
 }
 
 func nativeJSON(resp *http.Response, output any) error {

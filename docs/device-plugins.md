@@ -39,11 +39,11 @@ go test ./... -count=1
 go build -o web-console ./cmd/web-console
 ```
 
-相同协议可复用适配器。新协议可参考 [PiKVM](../internal/app/pikvm.go) 的登录流程、[GL.iNet](../internal/app/glinet.go) 的会话恢复规则和 [ESXi](../internal/app/esxi.go) 的 SOAP 处理。完整的测试插件在 [plugins_test.go](../internal/app/plugins_test.go) 中，仅测试二进制包含它。
+相同协议可复用适配器。新协议可参考 [PiKVM](../internal/app/devices/pikvm.lua) 的登录流程、[GL.iNet](../internal/app/glinet.go) 的会话恢复规则和 [ESXi](../internal/app/esxi.go) 的 SOAP 处理。完整的测试插件在 [plugins_test.go](../internal/app/plugins_test.go) 中，仅测试二进制包含它。
 
 ## 注册与配置
 
-[plugins.go](../internal/app/plugins.go) 定义了插件及代理钩子。每个插件在 `init()` 调用 `registerPlugin`。注册时会检查 ID、模式、入口、选项及适配器，重复或非法注册会让程序在启动时明确报错。多个设备并发使用同一个插件实例，用户状态应保存在各自的网关会话中。
+[plugins.go](../internal/app/plugins.go) 定义了插件及代理钩子。内置类型在 `init()` 调用 `registerPlugin`。厂商设备通过[第二版 Lua 插件](protocol-packages.md)安装，已有设备 ID 和 `custom-` 命名空间由运行时保留。注册时会检查 ID、模式、入口、选项及适配器，重复或非法注册会让程序在启动时明确报错。多个设备并发使用同一个插件实例，用户状态应保存在各自的网关会话中。
 
 | 字段 | 用法 |
 | --- | --- |

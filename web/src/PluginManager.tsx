@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Download, FileJson, LoaderCircle, Puzzle, Upload } from 'lucide-react'
 import { Modal } from './Modal'
-import type { Service } from './devicePlugins'
+import { DeviceIcon, type DevicePlugin, type Service } from './devicePlugins'
 import luaSample from './plugin-example.lua?raw'
 import sample from './plugin-example.json'
 import './plugins.css'
@@ -14,6 +14,8 @@ type Manifest = {
   entry: string
   description?: string
   fixedUser?: string
+  icon: string
+  protocol?: { bridge: string; routes: Record<string, string>; hooks?: string[] }
   auth: {
     type: 'manual' | 'basic' | 'form' | 'json' | 'lua'
     script?: string
@@ -33,6 +35,7 @@ type Change = {
 }
 type Props = {
   api: <T>(path: string, method?: string, body?: unknown) => Promise<T>
+  catalog: DevicePlugin[]
   devices: Service[]
   refresh: (id: string) => Promise<void>
   close: () => void
@@ -69,9 +72,12 @@ function download(m: Manifest) {
   setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
-export function PluginManager({ api, devices, refresh, close }: Props) {
+export function PluginManager({ api, catalog, devices, refresh, close }: Props) {
+  const content = useRef<HTMLDivElement>(null)
   const file = useRef<HTMLInputElement>(null)
   const [items, setItems] = useState<Installed[]>([])
+  const [query, setQuery] = useState('')
+  const [library, setLibrary] = useState<Manifest[] | null>(null)
   const [pending, setPending] = useState<Change | null>(null)
   const [trusted, setTrusted] = useState(false)
   const [busy, setBusy] = useState(true)
@@ -96,6 +102,28 @@ export function PluginManager({ api, devices, refresh, close }: Props) {
   }, [])
 
   const count = (id: string) => devices.filter((d) => d.type === id).length
+  const builtins = catalog.filter((p) => !items.some((item) => item.manifest.id === p.id))
+  const displayed = (library ?? items.map((i) => i.manifest)).filter((p) =>
+    (p.label + ' ' + p.id).toLowerCase().includes(query.trim().toLowerCase()),
+  )
+  async function toggleLibrary() {
+    setNotice('')
+    setError('')
+    setQuery('')
+    if (library) {
+      setLibrary(null)
+      return
+    }
+    setBusy(true)
+    try {
+      const originals = await api<Record<string, Manifest>>(root + '/defaults')
+      setLibrary(Object.values(originals))
+    } catch (e) {
+      setError((e as Error).message)
+    } finally {
+      setBusy(false)
+    }
+  }
   async function preview(upload: File) {
     setError('')
     setNotice('')
@@ -140,6 +168,8 @@ export function PluginManager({ api, devices, refresh, close }: Props) {
         )
       }
       setPending(null)
+      setLibrary(null)
+      setQuery(``)
       setNotice(`已${actions[kind]}「${manifest.label}」`)
       await refresh(manifest.id)
     } catch (e) {
@@ -148,6 +178,9 @@ export function PluginManager({ api, devices, refresh, close }: Props) {
       setBusy(false)
     }
   }
+  useEffect(() => {
+    content.current?.closest('dialog')?.scrollTo(0, 0)
+  }, [pending, library, error])
   const m = pending?.manifest
   const needsTrust =
     m?.auth.type === 'lua' &&
@@ -159,7 +192,17 @@ export function PluginManager({ api, devices, refresh, close }: Props) {
         if (!busy) close()
       }}
     >
-      <div className="plugin-body">
+      <div className="plugin-body" ref={content}>
+        {error && (
+          <div className="form-error" role="alert">
+            {error}
+          </div>
+        )}
+        {notice && (
+          <div role="status" className="plugin-success">
+            {notice}
+          </div>
+        )}
         {pending && m ? (
           <>
             <div className="plugin-heading">
@@ -184,6 +227,24 @@ export function PluginManager({ api, devices, refresh, close }: Props) {
                 <>
                   <dt>固定账号</dt>
                   <dd>{m.fixedUser}</dd>
+                </>
+              )}
+              {m.protocol && (
+                <>
+                  <dt>协议桥接</dt>
+                  <dd>{m.protocol.bridge}</dd>
+                  {Object.entries(m.protocol.routes).map(([name, path]) => (
+                    <div className="plugin-route" key={name}>
+                      <dt>{name}</dt>
+                      <dd>{path}</dd>
+                    </div>
+                  ))}
+                  {m.protocol.hooks?.length && (
+                    <>
+                      <dt>扩展钩子</dt>
+                      <dd>{m.protocol.hooks.join(' · ')}</dd>
+                    </>
+                  )}
                 </>
               )}
               {m.auth.loginPath && (
@@ -278,12 +339,35 @@ export function PluginManager({ api, devices, refresh, close }: Props) {
                 Lua 模板
               </button>
             </div>
-            <h3>已上传插件 · {items.length}</h3>
-            {!busy && !items.length && !error && (
+            <div className="plugin-list-heading">
+              <h3>
+                {library ? '默认插件库' : '已安装插件'} · {library?.length ?? items.length}
+              </h3>
+              <button disabled={busy} onClick={toggleLibrary}>
+                {library ? '返回已安装' : '恢复默认插件'}
+              </button>
+            </div>
+            {library ? (
+              <p>选择一个随程序提供的版本。确认后仅恢复所选插件，保留原有启停状态。建议先导出当前版本。</p>
+            ) : (
+              !busy && !error && <p>内置类型 · {builtins.map((p) => p.label).join('、')}</p>
+            )}
+            {!busy && !items.length && !error && !library && (
               <p className="plugin-empty">暂无上传插件。内置设备类型始终可用。</p>
             )}
-            {items.map((item) => {
-              const plugin = item.manifest
+            {(library?.length ?? items.length) > 4 && (
+              <input
+                type="search"
+                aria-label="搜索设备插件"
+                placeholder="搜索名称或插件 ID"
+                className="plugin-search"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+              />
+            )}
+            {!displayed.length && query && <p className="plugin-empty">没有匹配的插件</p>}
+            {displayed.map((plugin) => {
+              const item = items.find((i) => i.manifest.id === plugin.id)
               const used = count(plugin.id)
               const plan = (kind: Change['kind']) => {
                 setNotice('')
@@ -293,29 +377,46 @@ export function PluginManager({ api, devices, refresh, close }: Props) {
               }
               return (
                 <article className="plugin-item" key={plugin.id}>
-                  <div>
-                    <h4>
-                      {plugin.label}{' '}
-                      <span className={item.enabled ? 'enabled' : ''}>{item.enabled ? '已启用' : '已停用'}</span>
-                    </h4>
-                    <p>
-                      {plugin.id} · v{plugin.version} · {used} 台设备
-                    </p>
+                  <div className="plugin-meta">
+                    <DeviceIcon plugin={{ ...plugin, mode: 'auto' }} />
+                    <div>
+                      <h4>
+                        {plugin.label}{' '}
+                        {item && (
+                          <span className={item.enabled ? 'enabled' : ''}>
+                            {item.enabled ? '已启用' : '已停用'}
+                          </span>
+                        )}
+                      </h4>
+                      <p>
+                        {plugin.id} · v{plugin.version} · {plugin.auth.type === 'lua' ? 'Lua' : 'JSON'} · {used}{' '}
+                        台设备
+                      </p>
+                    </div>
                   </div>
                   <div className="plugin-controls">
                     <button disabled={busy} onClick={() => download(plugin)}>
                       导出
                     </button>
-                    <button disabled={busy} onClick={() => plan(item.enabled ? 'disable' : 'enable')}>
-                      {item.enabled ? '停用' : '启用'}
-                    </button>
-                    <button
-                      disabled={busy || used > 0}
-                      title={used ? '请先更换关联设备的类型或删除关联设备' : '卸载插件'}
-                      onClick={() => plan('remove')}
-                    >
-                      卸载
-                    </button>
+                    {library || !item ? (
+                      <button disabled={busy} onClick={() => plan(item ? 'update' : 'install')}>
+                        {item ? '恢复此版' : '重新安装'}
+                      </button>
+                    ) : (
+                      <>
+                        <button disabled={busy} onClick={() => plan(item.enabled ? 'disable' : 'enable')}>
+                          {item.enabled ? '停用' : '启用'}
+                        </button>
+                        <button
+                          className="remove-plugin"
+                          disabled={busy || used > 0}
+                          title={used ? '请先更换关联设备的类型或删除关联设备' : '卸载插件'}
+                          onClick={() => plan('remove')}
+                        >
+                          卸载
+                        </button>
+                      </>
+                    )}
                   </div>
                 </article>
               )
@@ -323,16 +424,6 @@ export function PluginManager({ api, devices, refresh, close }: Props) {
           </>
         )}
         {busy && <LoaderCircle size={18} className="spin" aria-label="正在处理" />}
-        {error && (
-          <div className="form-error" role="alert">
-            {error}
-          </div>
-        )}
-        {notice && (
-          <div role="status" className="plugin-success">
-            {notice}
-          </div>
-        )}
       </div>
       <div className="modal-actions">
         {pending ? (

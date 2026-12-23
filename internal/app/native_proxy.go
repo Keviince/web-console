@@ -80,7 +80,7 @@ func (n nativeProfile) capture(resp *http.Response, s Service, g *gatewaySession
 		g.authMu.Lock()
 		g.Manual = true
 		g.Version++
-		clearNativeSession(&http.Client{Jar: g.Jar}, s)
+		n.clear(&http.Client{Jar: g.Jar}, s)
 		g.authMu.Unlock()
 		g.disconnect()
 	}
@@ -93,6 +93,8 @@ func (n nativeProfile) capture(resp *http.Response, s Service, g *gatewaySession
 // nativeProfile composes the shared native session and page bridge with
 // protocol-specific request inspection, authentication and response capture.
 type nativeProfile struct {
+	Marker                 func() (string, error)
+	sessionCookie          string
 	Bootstrap              string
 	Redirect               func(string) bool
 	InitSession            func(*App, Service, *gatewaySession)
@@ -109,8 +111,9 @@ func (n nativeProfile) hooks(h proxyHooks) proxyHooks {
 	if (n.InspectPath == nil) != (n.Body == nil) {
 		panic("native body inspection requires a path filter and a handler")
 	}
+	n.sessionCookie = h.SessionCookie
 	h.Internal = n.serveBridge
-	h.Clear = clearNativeSession
+	h.Clear = n.clear
 	h.Rewrite = func(r *http.Request) { r.Header.Set("Accept-Encoding", "identity") }
 	h.IsLogout = func(r *http.Request) bool { return nativeInfo(r).Logout }
 	h.Prepare = n.prepare
@@ -120,7 +123,7 @@ func (n nativeProfile) hooks(h proxyHooks) proxyHooks {
 }
 
 func (n nativeProfile) prepare(a *App, w http.ResponseWriter, r *http.Request, s Service, g *gatewaySession) (*http.Request, error) {
-	a.consumeNativeLogoutMarker(w, r, s, g)
+	n.consumeNativeLogoutMarker(a, w, r, s, g)
 	if r.Method == "GET" && documentNavigation(r) {
 		if err := a.prepareNativePage(r, s, g); err != nil {
 			return nil, err

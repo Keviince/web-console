@@ -384,7 +384,7 @@ func TestBlikvmProtocolPreflightAndDisabledAuth(t *testing.T) {
 			s := Service{UpstreamURL: upstream.URL}
 			c, _ := clientFor(s, g)
 			defer c.CloseIdleConnections()
-			if err := (blikvmAdapter{}).Login(context.Background(), c, s, Credentials{"admin", "password"}); !errors.Is(err, errBliProtocol) || posts.Load() != 0 {
+			if err := a.store.registry()["blikvm"].Adapter.Login(context.Background(), c, s, Credentials{"admin", "password"}); !errors.Is(err, errBliProtocol) || posts.Load() != 0 {
 				t.Fatal("password sent to incompatible protocol", err)
 			}
 		})
@@ -471,7 +471,7 @@ func TestBlikvmLive(t *testing.T) {
 		}
 	}
 	c := &http.Client{Jar: g.Jar}
-	if err := (blikvmAdapter{}).Logout(context.Background(), c, s); err != nil || blikvmCookie(c, s) != nil {
+	if err := a.store.registry()["blikvm"].Adapter.Logout(context.Background(), c, s); err != nil || blikvmCookie(c, s) != nil {
 		t.Fatal("local session cleanup failed")
 	}
 }

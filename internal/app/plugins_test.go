@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +13,22 @@ import (
 	"sync/atomic"
 	"testing"
 )
+
+// Test-only catalog for fixtures that exercise a default installation
+// without a Store. Production starts from the three built-in types.
+var plugins pluginRegistry
+
+func TestMain(m *testing.M) {
+	plugins = maps.Clone(builtins)
+	for _, item := range deviceDefaults {
+		p, err := item.validateUpload()
+		if err != nil {
+			panic(item.ID + ": " + err.Error())
+		}
+		plugins[item.ID] = p
+	}
+	os.Exit(m.Run())
+}
 
 // A real extension compiled only into the test binary. Playwright also
 // consumes its catalog entry to exercise a type the React app has never seen.
