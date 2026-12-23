@@ -23,12 +23,12 @@ func TestHeaderGateway(t *testing.T) {
 				if strings.Contains(r.Header.Get("Cookie"), "wc_") {
 					t.Error("gateway cookie leaked")
 				}
-				if kind == "cpa" && r.URL.Path == "/management.html" {
+				if kind == "cpa" && (r.URL.Path == "/management.html" || r.URL.Path == cpaUsageDashboard) {
 					if r.Header.Get("Authorization") != "" {
 						t.Error("credential on page")
 					}
 					w.Header().Set("Content-Type", "text/html")
-					fmt.Fprint(w, "<html><body>CPA</body></html>")
+					fmt.Fprint(w, "<html><head><script>start()</script></head><body>CPA</body></html>")
 					return
 				}
 				if kind == "cpa" && r.URL.Path == "/v1/models" {
@@ -80,6 +80,14 @@ func TestHeaderGateway(t *testing.T) {
 				if !strings.Contains(page.Body.String(), "data-webconsole-cpa") {
 					t.Fatal("missing CPA bridge")
 				}
+				dashboard := get(cpaUsageDashboard, "").Body.String()
+				if !strings.Contains(dashboard, "data-webconsole-cpa-usage") ||
+					strings.Index(dashboard, "data-webconsole-cpa-usage") >= strings.Index(dashboard, "start()") {
+					t.Fatal("usage bridge must precede dashboard scripts")
+				}
+				if get("/v0/management/plugins/client-usage/health", "Bearer "+nativeBrowserMarker).Code != 200 {
+					t.Fatal("usage plugin could not authenticate")
+				}
 				if get("/v8/management/config", "Bearer "+nativeBrowserMarker).Code != 200 {
 					t.Fatal("no CPA substitution")
 				}
@@ -89,8 +97,10 @@ func TestHeaderGateway(t *testing.T) {
 				get("/v1/models", "Bearer "+nativeBrowserMarker)
 			}
 			a.sessions.revokeDevice(s.ID)
-			if get("/v8/management/config", "Bearer "+nativeBrowserMarker).Code != 401 {
-				t.Fatal("revoked grant accepted")
+			for _, path := range []string{"/v8/management/config", "/v0/management/plugins/client-usage/report"} {
+				if get(path, "Bearer "+nativeBrowserMarker).Code != 401 {
+					t.Fatal("revoked grant accepted")
+				}
 			}
 		})
 	}

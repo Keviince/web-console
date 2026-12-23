@@ -204,7 +204,8 @@ func (a *App) serveDevice(w http.ResponseWriter, r *http.Request, s Service) {
 			if s.Type == "tplink" {
 				cacheTPLinkStatic(resp)
 			}
-			if s.Type == "proxy" || s.Type == "basic" || (s.Type == "cpa" && r.URL.Path == "/management.html") {
+			cpaPage := s.Type == "cpa" && (r.URL.Path == "/management.html" || r.URL.Path == cpaUsageDashboard)
+			if s.Type == "proxy" || s.Type == "basic" || cpaPage {
 				if err := rewriteManualProxyResponse(resp, s, a.cfg.deviceOrigin(s.Slug)); err != nil {
 					return err
 				}

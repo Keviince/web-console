@@ -332,7 +332,7 @@ func TestNativeBrowserFixtures(t *testing.T) {
 	if path == "" {
 		t.Skip("optional browser fixture export")
 	}
-	fixtures := map[string]string{}
+	fixtures := map[string]string{"cpaLogin": cpaLoginBridge, "cpaUsage": cpaUsageBridge}
 	for _, kind := range []string{"pve", "esxi", "tplink", "xiaomi"} {
 		a := testApp(t)
 		f := newNative(t, kind)

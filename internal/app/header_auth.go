@@ -99,30 +99,57 @@ func applyHeaderAuth(r *http.Request, s Service, g *gatewaySession) {
 	}
 }
 
-// The SPA gets an inert marker, never the management key. Submit once per
-// document and only when the login form targets the current device origin.
+// Let CPA persist only the inert marker so same-origin plugins can reuse its
+// saved login. Never opt a manually entered credential into persistence.
 const cpaLoginBridge = `<script data-webconsole-cpa>
 (() => {
   const timer = setInterval(() => {
     const field = document.querySelector('input[name="cpa-management-key"]');
     const form = field?.form;
-    if (!form || field.disabled || !location.hash.startsWith('#/login')) return;
+    if (!form || field.disabled || field.readOnly || !location.hash.startsWith('#/login')) return;
     const origin = form.querySelector('[title="' + location.origin + '"]');
     if (!origin || form.querySelector('input[type="url"]') || field.getAttribute('aria-invalid') === 'true') return;
     clearInterval(timer);
     if (field.value && field.value !== 'webconsole-session') return;
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, 'webconsole-session');
     field.dispatchEvent(new Event('input', {bubbles: true}));
+    // CPA v8 uses one React-controlled checkbox. Leave unfamiliar forms alone.
+    const boxes = form.querySelectorAll('input[type="checkbox"]');
+    if (field.value === 'webconsole-session' && boxes.length === 1 && !boxes[0].checked && !boxes[0].disabled) {
+      boxes[0].click();
+    }
     requestAnimationFrame(() => {
-      if (field.isConnected && field.value === 'webconsole-session' && form.contains(origin)) form.requestSubmit();
+      if (field.isConnected && field.value === 'webconsole-session' && form.contains(origin) &&
+          origin.title === location.origin && !form.querySelector('input[type="url"]')) form.requestSubmit();
     });
   }, 120);
   setTimeout(() => clearInterval(timer), 15000);
 })();
 </script>`
 
+const cpaUsageDashboard = "/v0/resource/plugins/client-usage/dashboard"
+
+// Client Usage explicitly omits cookies when sending its bearer token. Only
+// the gateway marker needs the device session cookie, and only on this origin.
+const cpaUsageBridge = `<script data-webconsole-cpa-usage>
+(() => {
+  const fetch = window.fetch.bind(window);
+  window.fetch = (input, init) => {
+    if (init?.credentials === 'omit' && typeof input === 'string' &&
+        new Headers(init.headers).get('Authorization') === 'Bearer webconsole-session') {
+      const url = new URL(input, document.baseURI);
+      if (url.origin === location.origin && (url.pathname.startsWith('/v0/management/plugins/client-usage/') ||
+          url.pathname === '/v8/management/config/access/api-keys')) {
+        return fetch(input, {...init, credentials: 'same-origin'});
+      }
+    }
+    return fetch(input, init);
+  };
+})();
+</script>`
+
 func bridgeCPA(resp *http.Response, g *gatewaySession) {
-	if resp.StatusCode != 200 || resp.Request.Method != "GET" || resp.Request.URL.Path != "/management.html" ||
+	if resp.StatusCode != 200 || resp.Request.Method != "GET" ||
 		!strings.HasPrefix(resp.Header.Get("Content-Type"), "text/html") {
 		return
 	}
@@ -136,7 +163,17 @@ func bridgeCPA(resp *http.Response, g *gatewaySession) {
 	if len(data) > 32<<20 {
 		return
 	}
-	if pos := bytes.LastIndex(data, []byte("</body>")); pos >= 0 {
-		replaceResponseBody(resp, bytes.Join([][]byte{data[:pos], []byte(cpaLoginBridge), data[pos:]}, nil))
+	var pos int
+	var script string
+	switch resp.Request.URL.Path {
+	case "/management.html":
+		pos, script = bytes.LastIndex(data, []byte("</body>")), cpaLoginBridge
+	case cpaUsageDashboard:
+		pos, script = bytes.Index(data, []byte("<script")), cpaUsageBridge
+	default:
+		return
+	}
+	if pos >= 0 {
+		replaceResponseBody(resp, bytes.Join([][]byte{data[:pos], []byte(script), data[pos:]}, nil))
 	}
 }
