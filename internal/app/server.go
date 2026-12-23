@@ -188,6 +188,14 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) {
 	if p == nil {
 		return
 	}
+	if r.URL.Path == "/api/device-plugins" {
+		if r.Method != "GET" {
+			w.WriteHeader(405)
+			return
+		}
+		jsonReply(w, 200, plugins.catalog())
+		return
+	}
 	if r.URL.Path == "/api/me" && r.Method == "GET" {
 		jsonReply(w, 200, map[string]string{"name": p.Name, "csrfToken": p.CSRF, "deviceDomain": a.cfg.DeviceDomain})
 		return
@@ -276,7 +284,6 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if input.Credentials == nil && s.HasCredentials && storesCredentials(next.Type) &&
-				(headerKind(s.Type) || headerKind(next.Type)) &&
 				(s.Type != next.Type || s.UpstreamURL != next.UpstreamURL || s.TrustedCA != next.TrustedCA ||
 					s.CertificatePin != next.CertificatePin || s.IgnoreCertificateTime != next.IgnoreCertificateTime) {
 				jsonError(w, 400, "更改设备类型、地址或证书信任配置时，请重新输入凭据")
@@ -301,6 +308,11 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) {
 		default:
 			w.WriteHeader(405)
 		}
+		return
+	}
+	plugin := plugins[s.Type]
+	if plugin == nil {
+		jsonError(w, 409, errPluginUnavailable.Error())
 		return
 	}
 	switch parts[1] {
@@ -332,7 +344,7 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(405)
 			return
 		}
-		if s.Type == "link" {
+		if plugin.Info.Mode == modeLink {
 			jsonReply(w, 200, map[string]string{"url": s.UpstreamURL})
 			return
 		}
@@ -343,7 +355,7 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(405)
 			return
 		}
-		if s.Type == "link" {
+		if plugin.Info.Mode == modeLink {
 			jsonReply(w, 200, map[string]string{"message": "普通链接将直接在浏览器打开，未进行代登录检查"})
 			return
 		}
@@ -360,7 +372,7 @@ func (a *App) testDevice(w http.ResponseWriter, r *http.Request, s Service) {
 	}
 	a.log.Info("device test successful", "service", s.ID)
 	message := "连接与自动登录验证通过"
-	if s.Type == "proxy" {
+	if plugins[s.Type].Info.Mode == modeManual {
 		message = "代理连接通过，请在原页面手动登录"
 	}
 	jsonReply(w, 200, map[string]string{"message": message})

@@ -48,7 +48,8 @@ for (const kind of ['pve', 'esxi', 'tplink', 'xiaomi']) {
 for (const [origin, host] of [
   ['https://esxi.console.example.com', 'esxi.console.example.com:443'],
   ['https://esxi.console.example.com:8443', 'esxi.console.example.com:8443'],
-  ['http://esxi.console.example.com', 'esxi.console.example.com:80'],
+  // Keep this an actual HTTP navigation even with Chrome's HTTPS upgrades.
+  ['http://esxi.console.localhost', 'esxi.console.localhost:80'],
 ] as const) {
   test(`ESXi supplies the Host Client port at ${origin}`, async ({ page }) => {
     test.skip(!fixturePath, 'Generate backend fixtures with TestNativeBrowserFixtures')

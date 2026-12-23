@@ -10,6 +10,7 @@ jobs:
   checks:
     runs-on: ubuntu-latest
     env:
+      WEBCONSOLE_PLUGINS_BROWSER_FIXTURE: ${{ github.workspace }}/plugins-browser.json
       WEBCONSOLE_BLI_BROWSER_FIXTURE: ${{ github.workspace }}/blikvm-browser.json
       WEBCONSOLE_GL_BROWSER_FIXTURE: ${{ github.workspace }}/glinet-browser.json
       WEBCONSOLE_NATIVE_BROWSER_FIXTURE: ${{ github.workspace }}/native-browser.json

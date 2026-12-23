@@ -129,3 +129,53 @@ func capturePVELogin(resp *http.Response, s Service, g *gatewaySession) error {
 	g.Version++
 	return nil
 }
+
+const pveBootstrap = `
+ remove.call(localStorage,'ProxmoxUser');
+ if(config.authenticated)cookie('PVEAuthCookie',marker);else document.cookie='PVEAuthCookie=;path=/;expires=Thu, 01 Jan 1970 00:00:00 GMT';
+ let proto=document,desc;while(proto&&!desc){desc=Object.getOwnPropertyDescriptor(proto,'cookie');proto=Object.getPrototypeOf(proto);}
+ if(desc?.get&&desc?.set){Object.defineProperty(document,'cookie',{configurable:true,get(){return desc.get.call(document);},set(value){desc.set.call(document,value);if(/^PVEAuthCookie=;/i.test(value))logout();}});}
+`
+
+func pveBody(r *http.Request, b []byte, s Service, g *gatewaySession, info *nativeRequestInfo) []byte {
+	info.Login = true
+	form, err := url.ParseQuery(string(b))
+	if err == nil && form.Get("password") == nativeBrowserMarker {
+		auth := nativeSession(&http.Client{Jar: g.Jar}, s)
+		if auth.Token != "" {
+			form.Set("password", auth.Token)
+			b = []byte(form.Encode())
+		}
+	}
+
+	return b
+}
+
+func pveAuth(r *http.Request, s Service, g *gatewaySession) {
+	auth := nativeSession(&http.Client{Jar: g.Jar}, s)
+	r.Header.Del("CSRFPreventionToken")
+	if auth.CSRF != "" {
+		r.Header.Set("CSRFPreventionToken", auth.CSRF)
+	}
+}
+
+func init() {
+	profile := nativeProfile{Bootstrap: pveBootstrap, InspectPath: pveLoginPath, Body: pveBody, OnLogin: capturePVELogin}
+	registerPlugin(devicePlugin{
+		Info:  pluginInfo{ID: "pve", Label: "PVE", Mode: modeAuto, Icon: "server", Entry: "/", UserPlaceholder: "root@pam / user@pve", Description: "虚拟机与主机管理"},
+		Order: 60, Adapter: pveAdapter{},
+		Proxy: profile.hooks(proxyHooks{Apply: pveAuth, CanRetry: safeRequest, SessionCookie: "PVEAuthCookie",
+			BrowserCookie: func(c *http.Cookie) bool {
+				if c.Name == "PVEAuthCookie" && !pveChallenge(c.Value) {
+					c.Value = nativeBrowserMarker
+					c.HttpOnly = false
+				}
+				return true
+			},
+		}),
+	})
+}
+
+func pveChallenge(ticket string) bool {
+	return strings.HasPrefix(ticket, "PVE:!tfa!") || strings.HasPrefix(ticket, "PVE:tfa!")
+}

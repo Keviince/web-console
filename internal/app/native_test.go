@@ -371,7 +371,7 @@ func TestNativeBootstrapOnlyChangesDocuments(t *testing.T) {
 			r.Header.Set("Accept", tc.accept)
 			const fragment = `<div class="login"><input type="password"><span>{{status}}</span></div>`
 			resp := &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/html"}}, Body: io.NopCloser(strings.NewReader(fragment)), Request: r}
-			if err := bridgeNativeResponse(resp, s, g); err != nil {
+			if err := plugins[s.Type].Proxy.Modify(resp, s, g, "https://esxi.test"); err != nil {
 				t.Fatal(err)
 			}
 			defer resp.Body.Close()

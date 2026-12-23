@@ -15,9 +15,9 @@ import (
 // query parameter and password+OTP login. Keep it separate from PiKVM.
 type glinetAdapter struct{}
 
-var errGLProtocol = errors.New("GL.iNet KVM 响应不兼容当前登录协议，请使用原页面手动登录")
-var errGLInteractive = errors.New("GL.iNet KVM 已开启双因素认证，请在原页面输入密码和验证码")
-var errGLRateLimit = errors.New("GL.iNet KVM 限制了登录尝试，请稍后再试或使用原页面登录")
+var errGLProtocol = &adapterError{errNativeProtocol, "GL.iNet KVM 响应不兼容当前登录协议，请使用原页面手动登录"}
+var errGLInteractive = &adapterError{errNativeInteractive, "GL.iNet KVM 已开启双因素认证，请在原页面输入密码和验证码"}
+var errGLRateLimit = &adapterError{errNativeRateLimit, "GL.iNet KVM 限制了登录尝试，请稍后再试或使用原页面登录"}
 var glinetTokenPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{16,256}$`)
 
 type glinetResponse struct {
@@ -243,4 +243,33 @@ func glinetSafeRequest(r *http.Request) bool {
 		return true
 	}
 	return false
+}
+
+const glinetBootstrap = `
+ if(config.authenticated){localStorage.setItem('gl-kvm-token-keys',JSON.stringify({glkvm:marker}));localStorage.setItem('gl-kvm-token-key',marker);cookie('auth_token',marker);}
+ else{remove.call(localStorage,'gl-kvm-token-keys');remove.call(localStorage,'gl-kvm-token-key');document.cookie='auth_token=;path=/;expires=Thu, 01 Jan 1970 00:00:00 GMT';}
+`
+
+func init() {
+	profile := nativeProfile{
+		Bootstrap: glinetBootstrap,
+		Classify: func(r *http.Request, info *nativeRequestInfo) {
+			info.Login = r.Method == "POST" && r.URL.Path == "/api/auth/login"
+			info.Logout = r.Method == "POST" && r.URL.Path == "/api/auth/logout"
+		},
+		OnLogin: captureGlinetLogin,
+	}
+	registerPlugin(devicePlugin{
+		Info:  pluginInfo{ID: "glinet", Label: "GL.iNet KVM", Mode: modeAuto, Icon: "monitor", Entry: "/#/", FixedUser: "admin", Description: "远程画面与键鼠控制"},
+		Order: 40, Adapter: glinetAdapter{},
+		Proxy: profile.hooks(proxyHooks{Apply: applyGlinetAuth, CanRetry: glinetSafeRequest, SessionCookie: "auth_token",
+			BrowserCookie: func(c *http.Cookie) bool {
+				if c.Name == "auth_token" {
+					c.Value = nativeBrowserMarker
+					c.HttpOnly = false
+				}
+				return true
+			},
+		}),
+	})
 }

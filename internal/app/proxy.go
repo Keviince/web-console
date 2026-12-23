@@ -21,10 +21,12 @@ func (a *App) serveDevice(w http.ResponseWriter, r *http.Request, s Service) {
 	// browsers send Origin: null; strict-origin also keeps launch tickets
 	// and upstream paths out of Referer headers.
 	w.Header().Set("Referrer-Policy", "strict-origin")
-	if s.Type == "link" {
+	plugin := plugins[s.Type]
+	if plugin == nil || plugin.Info.Mode == modeLink {
 		http.NotFound(w, r)
 		return
 	}
+	hooks := plugin.Proxy
 	if r.URL.Path == "/__webconsole/start" {
 		if r.Method != "GET" {
 			w.WriteHeader(405)
@@ -42,7 +44,7 @@ func (a *App) serveDevice(w http.ResponseWriter, r *http.Request, s Service) {
 		r = r.WithContext(ctx)
 		a.cookie(w, gatewayCookie, g.ID, g.Expires)
 		w.Header().Set("Cache-Control", "no-store")
-		if s.Type == "proxy" {
+		if plugin.Info.Mode == modeManual {
 			g.authMu.Lock()
 			g.Manual = true
 			g.authMu.Unlock()
@@ -71,21 +73,18 @@ func (a *App) serveDevice(w http.ResponseWriter, r *http.Request, s Service) {
 		}
 		g.authMu.Lock()
 		g.Manual = true
-		if s.Type == "blikvm" {
-			clearBlikvmSession(&http.Client{Jar: g.Jar}, s)
-		}
-		if quickLoginKind(s.Type) {
-			clearNativeSession(&http.Client{Jar: g.Jar}, s)
+		if hooks.Clear != nil {
+			hooks.Clear(&http.Client{Jar: g.Jar}, s)
 		}
 		g.authMu.Unlock()
 		entry := manualEntry(s)
 		http.Redirect(w, r, entry, http.StatusSeeOther)
 		return
 	}
-	if quickLoginKind(s.Type) && a.serveNativeBridge(w, r, s, g) {
-		return
-	}
 	if strings.HasPrefix(r.URL.Path, "/__webconsole/") {
+		if hooks.Internal != nil && hooks.Internal(a, w, r, s, g) {
+			return
+		}
 		http.NotFound(w, r)
 		return
 	}
@@ -106,50 +105,16 @@ func (a *App) serveDevice(w http.ResponseWriter, r *http.Request, s Service) {
 			return
 		}
 	}
-	if quickLoginKind(s.Type) {
-		a.consumeNativeLogoutMarker(w, r, s, g)
-		if r.Method == "GET" && documentNavigation(r) {
-			if err := a.prepareNativePage(r, s, g); err != nil {
-				a.deviceError(w, r, s, g, err)
-				return
-			}
-			g.authMu.Lock()
-			manual := g.Manual
-			g.authMu.Unlock()
-			if !manual && nativeEntryRedirect(s, r) && r.URL.RequestURI() != s.EntryPath {
-				http.Redirect(w, r, s.EntryPath, http.StatusSeeOther)
-				return
-			}
-		}
-		a.ensureESXiCSRF(s, g)
-		r = prepareNativeRequest(r, s, g)
-	}
-	if s.Type == "blikvm" && r.Method == "GET" && documentNavigation(r) {
-		if err := a.prepareBlikvmPage(r.Context(), s, g); err != nil {
+	if hooks.Prepare != nil {
+		prepared, err := hooks.Prepare(a, w, r, s, g)
+		if err != nil {
 			a.deviceError(w, r, s, g, err)
 			return
 		}
-		g.authMu.Lock()
-		manual := g.Manual
-		g.authMu.Unlock()
-		if !manual && r.URL.Path == "/" && s.EntryPath != "/" {
-			http.Redirect(w, r, s.EntryPath, http.StatusSeeOther)
+		if prepared == nil { // Plugin handled navigation.
 			return
 		}
-	}
-	// NanoKVM's hash router guards the desktop with a readable auth marker.
-	// Restore it after a real account check, including a reload after WS expiry.
-	if s.Type == "nanokvm" && r.Method == "GET" && r.URL.Path == "/" && documentNavigation(r) {
-		g.authMu.Lock()
-		manual := g.Manual
-		g.authMu.Unlock()
-		if !manual {
-			if err := a.ensureLogin(r.Context(), s, g, nil); err != nil {
-				a.deviceError(w, r, s, g, err)
-				return
-			}
-			a.publishNanoMarker(w.Header(), g.Expires)
-		}
+		r = prepared
 	}
 	t, err := a.proxyTransport(s)
 	if err != nil {
@@ -164,24 +129,11 @@ func (a *App) serveDevice(w http.ResponseWriter, r *http.Request, s Service) {
 			// Forwarded headers from the browser are removed by ReverseProxy.Rewrite.
 			p.Out.Header.Set("X-Forwarded-Proto", strings.Split(a.cfg.PortalURL, ":")[0])
 			p.Out.Header.Set("X-Forwarded-Host", r.Host)
-			if s.Type != "proxy" && !headerKind(s.Type) {
+			if !hooks.ForwardAuthorization {
 				p.Out.Header.Del("Authorization")
 			}
-			if s.Type == "proxy" || headerKind(s.Type) {
-				p.Out.Header.Set("Accept-Encoding", "identity")
-				// Always rewrite a complete fresh page instead of reusing a cached
-				// upstream representation containing private-address URLs.
-				p.Out.Header.Del("If-None-Match")
-				p.Out.Header.Del("If-Modified-Since")
-			}
-			if s.Type == "blikvm" {
-				p.Out.Header.Del("Username")
-				if r.URL.Path == blikvmAPI+"/auth/login" || r.URL.Path == blikvmAPI+"/auth/logout" {
-					p.Out.Header.Set("Accept-Encoding", "identity")
-				}
-			}
-			if quickLoginKind(s.Type) {
-				p.Out.Header.Set("Accept-Encoding", "identity")
+			if hooks.Rewrite != nil {
+				hooks.Rewrite(p.Out)
 			}
 			for key := range p.Out.Header {
 				if strings.HasPrefix(strings.ToLower(key), "x-authentik-") {
@@ -197,31 +149,13 @@ func (a *App) serveDevice(w http.ResponseWriter, r *http.Request, s Service) {
 				p.Out.Header.Set("Referer", ref.String())
 			}
 		},
-		Transport:     &deviceRoundTripper{app: a, service: s, session: g, base: t},
+		Transport:     &deviceRoundTripper{app: a, plugin: plugin, service: s, session: g, base: t},
 		FlushInterval: -1,
 		ModifyResponse: func(resp *http.Response) error {
 			resp.Header.Del("Alt-Svc")
-			if s.Type == "tplink" {
-				cacheTPLinkStatic(resp)
-			}
-			cpaPage := s.Type == "cpa" && (r.URL.Path == "/management.html" || r.URL.Path == cpaUsageDashboard)
-			if s.Type == "proxy" || s.Type == "basic" || cpaPage {
-				if err := rewriteManualProxyResponse(resp, s, a.cfg.deviceOrigin(s.Slug)); err != nil {
+			if hooks.Modify != nil {
+				if err := hooks.Modify(resp, s, g, a.cfg.deviceOrigin(s.Slug)); err != nil {
 					return err
-				}
-				if s.Type == "cpa" {
-					bridgeCPA(resp, g)
-				}
-			}
-			if s.Type == "blikvm" && strings.HasPrefix(r.URL.Path, blikvmAPI+"/auth/") {
-				resp.Header.Set("Cache-Control", "no-store")
-			}
-			if quickLoginKind(s.Type) {
-				if err := bridgeNativeResponse(resp, s, g); err != nil {
-					return err
-				}
-				if location := resp.Header.Get("Location"); location != "" {
-					resp.Header.Set("Location", nativeRedirectLocation(location, s, g))
 				}
 			}
 			if location := resp.Header.Get("Location"); location != "" {
@@ -236,22 +170,19 @@ func (a *App) serveDevice(w http.ResponseWriter, r *http.Request, s Service) {
 			cookies := resp.Cookies()
 			resp.Header.Del("Set-Cookie")
 			for _, cookie := range cookies {
-				if internalCookie(cookie.Name) || s.Type == "blikvm" && cookie.Name == blikvmSessionCookie {
+				if internalCookie(cookie.Name) || cookie.Name == hooks.PrivateCookie || hooks.BrowserCookie != nil && !hooks.BrowserCookie(cookie) {
 					continue
 				}
 				cookie.Domain = ""
 				cookie.Secure = !a.cfg.DevHTTP
 				resp.Header.Add("Set-Cookie", cookie.String())
 			}
-			if quickLoginKind(s.Type) {
-				nativeGatewayCookies(resp.Header, s, a.cfg.DevHTTP)
-			}
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			var loginErr *proxyLoginError
 			if errors.As(err, &loginErr) {
-				if errors.Is(loginErr.err, errBliProtocol) || errors.Is(loginErr.err, errNativeProtocol) || errors.Is(loginErr.err, errGLProtocol) {
+				if errors.Is(loginErr.err, errNativeProtocol) {
 					requestID := logDeviceFailure(a.log, "device page bridge failed", s, "page_bridge", loginErr.err)
 					w.Header().Set("X-WebConsole-Request-ID", requestID)
 				}
@@ -321,6 +252,7 @@ type proxyLoginError struct{ err error }
 func (e *proxyLoginError) Error() string { return "device session recovery failed" }
 
 type deviceRoundTripper struct {
+	plugin  *devicePlugin
 	app     *App
 	service Service
 	session *gatewaySession
@@ -329,34 +261,23 @@ type deviceRoundTripper struct {
 
 func (t *deviceRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
 	g := t.session
+	hooks := t.plugin.Proxy
+	logout := hooks.IsLogout != nil && hooks.IsLogout(r)
 	g.authMu.Lock()
-	version, manual := g.Version, g.Manual
-	g.authMu.Unlock()
-	if nativeInfo(r).Logout {
-		g.authMu.Lock()
-		g.Manual = true
-		g.authMu.Unlock()
-	}
-	if t.service.Type == "nanokvm" && r.Method == "POST" && r.URL.Path == "/api/auth/logout" {
-		g.authMu.Lock()
-		g.Manual = true
-		g.authMu.Unlock()
-	}
-	if t.service.Type == "blikvm" && r.Method == "POST" && r.URL.Path == blikvmAPI+"/auth/logout" {
-		g.authMu.Lock()
+	if logout {
 		g.Manual = true
 		g.Version++
-		g.authMu.Unlock()
-		manual = true
 	}
+	version, manual := g.Version, g.Manual
+	g.authMu.Unlock()
 	resp, err := t.send(r)
 	if err != nil {
 		return nil, err
 	}
-	if t.service.Type == "proxy" || manual || nativeInfo(r).Logout || !adapterFor(t.service.Type).Expired(resp) {
+	if manual || t.plugin.Adapter == nil || !t.plugin.Adapter.Expired(resp) {
 		return resp, nil
 	}
-	if !safeDeviceRequest(r) || t.service.Type == "glinet" && !glinetSafeRequest(r) {
+	if hooks.CanRetry == nil || !hooks.CanRetry(r) || (r.Body != nil && r.Body != http.NoBody && r.GetBody == nil) {
 		resp.Header.Set("X-WebConsole-Session-Expired", "true")
 		return resp, nil
 	}
@@ -366,11 +287,8 @@ func (t *deviceRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) 
 	}
 	// Only GET/HEAD and explicitly recognized native read operations reach this branch.
 	resp, err = t.send(r)
-	if err == nil {
-		t.addSessionCookies(resp)
-		if t.service.Type == "nanokvm" && !adapterFor(t.service.Type).Expired(resp) {
-			t.app.publishNanoMarker(resp.Header, g.Expires)
-		}
+	if err == nil && hooks.Publish != nil && !t.plugin.Adapter.Expired(resp) {
+		hooks.Publish(t.app, resp.Header, t.service, g, r.URL)
 	}
 	return resp, err
 }
@@ -387,9 +305,10 @@ func (t *deviceRoundTripper) send(r *http.Request) (*http.Response, error) {
 			return nil, err
 		}
 	}
+	hooks := t.plugin.Proxy
 	cookies := map[string]*http.Cookie{}
 	for _, c := range out.Cookies() {
-		if !internalCookie(c.Name) && !(t.service.Type == "blikvm" && c.Name == blikvmSessionCookie) {
+		if !internalCookie(c.Name) && c.Name != hooks.PrivateCookie {
 			cookies[c.Name] = c
 		}
 	}
@@ -402,14 +321,8 @@ func (t *deviceRoundTripper) send(r *http.Request) (*http.Response, error) {
 	for _, c := range cookies {
 		out.AddCookie(c)
 	}
-	if t.service.Type == "blikvm" {
-		applyBlikvmAuth(out)
-	}
-	if quickLoginKind(t.service.Type) {
-		applyNativeAuth(out, t.service, t.session)
-	}
-	if headerKind(t.service.Type) {
-		applyHeaderAuth(out, t.service, t.session)
+	if hooks.Apply != nil {
+		hooks.Apply(out, t.service, t.session)
 	}
 	resp, err := t.base.RoundTrip(out)
 	if err == nil {
@@ -420,14 +333,8 @@ func (t *deviceRoundTripper) send(r *http.Request) (*http.Response, error) {
 			}
 		}
 		t.session.Jar.SetCookies(out.URL, cs)
-		if quickLoginKind(t.service.Type) {
-			if captureErr := t.captureNativeResponse(resp); captureErr != nil {
-				_ = resp.Body.Close()
-				return nil, &proxyLoginError{captureErr}
-			}
-		}
-		if t.service.Type == "blikvm" {
-			if captureErr := captureBlikvmResponse(resp, t.service, t.session); captureErr != nil {
+		if hooks.Capture != nil {
+			if captureErr := hooks.Capture(resp, t.service, t.session); captureErr != nil {
 				_ = resp.Body.Close()
 				return nil, &proxyLoginError{captureErr}
 			}
@@ -435,44 +342,23 @@ func (t *deviceRoundTripper) send(r *http.Request) (*http.Response, error) {
 	}
 	return resp, err
 }
-func (t *deviceRoundTripper) addSessionCookies(resp *http.Response) {
-	if t.service.Type == "glinet" {
-		return
-	}
-	u := resp.Request.URL
-	for _, c := range t.session.Jar.Cookies(u) {
-		if authCookie(c.Name) {
-			c.Path = "/"
-			c.HttpOnly = true
-			c.Secure = !t.app.cfg.DevHTTP
-			c.SameSite = http.SameSiteLaxMode
-			resp.Header.Add("Set-Cookie", c.String())
-		}
+func (a *App) publishDeviceCookies(w http.ResponseWriter, s Service, g *gatewaySession) {
+	if publish := plugins[s.Type].Proxy.Publish; publish != nil {
+		u, _ := url.Parse(s.UpstreamURL + s.EntryPath)
+		publish(a, w.Header(), s, g, u)
 	}
 }
-func authCookie(name string) bool { return name == "auth_token" || strings.HasPrefix(name, "sysauth") }
-func (a *App) publishDeviceCookies(w http.ResponseWriter, s Service, g *gatewaySession) {
-	if s.Type == "glinet" {
-		return
-	}
-	if s.Type == "nanokvm" {
-		a.publishNanoMarker(w.Header(), g.Expires)
-		return
-	}
-	u, _ := url.Parse(s.UpstreamURL + s.EntryPath)
+
+func publishAuthCookies(a *App, h http.Header, _ Service, g *gatewaySession, u *url.URL) {
 	for _, c := range g.Jar.Cookies(u) {
-		if authCookie(c.Name) {
+		if c.Name == "auth_token" || strings.HasPrefix(c.Name, "sysauth") {
 			c.Path = "/"
 			c.HttpOnly = true
 			c.Secure = !a.cfg.DevHTTP
 			c.SameSite = http.SameSiteLaxMode
-			http.SetCookie(w, c)
+			h.Add("Set-Cookie", c.String())
 		}
 	}
-}
-func (a *App) publishNanoMarker(header http.Header, expires time.Time) {
-	cookie := &http.Cookie{Name: "nano-kvm-auth", Value: "1", Path: "/", Secure: !a.cfg.DevHTTP, SameSite: http.SameSiteStrictMode, Expires: expires}
-	header.Add("Set-Cookie", cookie.String())
 }
 
 type trackingWriter struct {
@@ -522,7 +408,7 @@ func (a *App) deviceError(w http.ResponseWriter, r *http.Request, s Service, g *
 // revokeUpstream is best effort; gateway authorization is revoked even when the device is offline.
 func (a *App) revokeUpstream(g *gatewaySession) {
 	s, err := a.store.Get(context.Background(), g.ServiceID)
-	if err != nil || s.Type == "proxy" {
+	if err != nil || !storesCredentials(s.Type) {
 		return
 	}
 	c, err := clientFor(s, g)
@@ -532,7 +418,7 @@ func (a *App) revokeUpstream(g *gatewaySession) {
 	defer c.Transport.(*http.Transport).CloseIdleConnections()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	_ = adapterFor(s.Type).Logout(ctx, c, s)
+	_ = plugins[s.Type].Adapter.Logout(ctx, c, s)
 }
 
 var _ io.ReadWriteCloser = (*trackedConn)(nil)

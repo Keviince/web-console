@@ -18,19 +18,20 @@ import (
 )
 
 type Service struct {
-	ID                    string `json:"id"`
-	Name                  string `json:"name"`
-	Slug                  string `json:"slug"`
-	Type                  string `json:"type"`
-	UpstreamURL           string `json:"upstreamUrl"`
-	EntryPath             string `json:"entryPath"`
-	Group                 string `json:"group"`
-	Notes                 string `json:"notes"`
-	TrustedCA             string `json:"trustedCa,omitempty"`
-	CertificatePin        string `json:"certificatePin,omitempty"`
-	IgnoreCertificateTime bool   `json:"ignoreCertificateTime,omitempty"`
-	HasCredentials        bool   `json:"hasCredentials"`
-	TPLinkProtocol        string `json:"tplinkProtocol,omitempty"`
+	ID                    string            `json:"id"`
+	Name                  string            `json:"name"`
+	Slug                  string            `json:"slug"`
+	Type                  string            `json:"type"`
+	UpstreamURL           string            `json:"upstreamUrl"`
+	EntryPath             string            `json:"entryPath"`
+	Group                 string            `json:"group"`
+	Notes                 string            `json:"notes"`
+	TrustedCA             string            `json:"trustedCa,omitempty"`
+	CertificatePin        string            `json:"certificatePin,omitempty"`
+	IgnoreCertificateTime bool              `json:"ignoreCertificateTime,omitempty"`
+	HasCredentials        bool              `json:"hasCredentials"`
+	Options               map[string]string `json:"options,omitempty"`
+	TPLinkProtocol        string            `json:"tplinkProtocol,omitempty"`
 }
 type Credentials struct {
 	Username string `json:"username"`
@@ -226,76 +227,46 @@ func (s *Store) Credentials(ctx context.Context, id string) (Credentials, error)
 	err = json.Unmarshal(plain, &c)
 	return c, err
 }
-func storesCredentials(kind string) bool { return kind != "link" && kind != "proxy" }
-
 func validateService(s *Service, cfg Config) error {
 	s.Name = strings.TrimSpace(s.Name)
 	s.Slug = strings.ToLower(strings.TrimSpace(s.Slug))
 	if s.Name == "" || len(s.Name) > 120 || !validSlug(s.Slug) {
 		return errors.New("名称必填，子域名仅支持小写字母、数字和连字符")
 	}
-	if s.Type != "pikvm" && s.Type != "nanokvm" && s.Type != "blikvm" && s.Type != "openwrt" && s.Type != "link" && s.Type != "proxy" && !quickLoginKind(s.Type) && !headerKind(s.Type) {
+	plugin := plugins[s.Type]
+	if plugin == nil {
 		return errors.New("不支持的设备类型")
+	}
+	if err := plugin.validateOptions(s); err != nil {
+		return err
 	}
 	u, err := url.Parse(s.UpstreamURL)
 	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Scheme != "http" && u.Scheme != "https") {
 		return errors.New("设备地址必须是 HTTP(S) 地址，不能包含账号密码、查询参数或片段")
 	}
-	if s.Type == "tplink" {
-		if s.TPLinkProtocol == "" {
-			s.TPLinkProtocol = "slp"
+	if plugin.Normalize != nil {
+		if err := plugin.Normalize(s, u); err != nil {
+			return err
 		}
-		if s.TPLinkProtocol != "slp" {
-			return errors.New("不支持的 TP-Link 快速登录协议")
-		}
-		if u.Path == "/login.htm" {
-			u.Path = ""
-			s.UpstreamURL = u.String()
-		}
-	} else {
-		s.TPLinkProtocol = ""
+		s.UpstreamURL = u.String()
 	}
-	if s.Type != "link" && u.Path != "" && u.Path != "/" {
+	if plugin.Info.Mode != modeLink && u.Path != "" && u.Path != "/" {
 		return errors.New("代理设备地址只能包含协议、主机和端口")
 	}
 	if u.Host == cfg.portalHost() || u.Hostname() == cfg.DeviceDomain || strings.HasSuffix(u.Hostname(), "."+cfg.DeviceDomain) {
 		return errors.New("设备地址不能指向门户或设备代理域名")
 	}
-	if s.Type == "link" {
+	if plugin.Info.Mode == modeLink {
 		s.TrustedCA = ""
 		s.CertificatePin = ""
 		s.IgnoreCertificateTime = false
-		if s.EntryPath == "" {
-			s.EntryPath = "/"
-		}
 	} else {
 		s.UpstreamURL = strings.TrimRight(s.UpstreamURL, "/")
-		if s.EntryPath == "" {
-			if s.Type == "cpa" {
-				s.EntryPath = "/management.html"
-			} else if s.Type == "basic" {
-				s.EntryPath = "/"
-			} else if s.Type == "pikvm" {
-				s.EntryPath = "/kvm/"
-			} else if s.Type == "nanokvm" {
-				s.EntryPath = "/#/"
-			} else if s.Type == "blikvm" {
-				s.EntryPath = "/"
-			} else if s.Type == "glinet" {
-				s.EntryPath = "/#/"
-			} else if s.Type == "pve" || s.Type == "tplink" || s.Type == "proxy" {
-				s.EntryPath = "/"
-			} else if s.Type == "esxi" {
-				s.EntryPath = "/ui/"
-			} else if s.Type == "xiaomi" {
-				s.EntryPath = "/cgi-bin/luci/;stok=" + nativeBrowserMarker + "/web/home"
-			} else {
-				s.EntryPath = "/cgi-bin/luci/"
-			}
-		}
 	}
-	entry, err := url.Parse(s.EntryPath)
-	if err != nil || !strings.HasPrefix(s.EntryPath, "/") || strings.HasPrefix(s.EntryPath, "//") || strings.ContainsAny(s.EntryPath, "\\\r\n") || entry.Host != "" || entry.Scheme != "" || strings.HasPrefix(entry.Path, "/__webconsole/") {
+	if s.EntryPath == "" {
+		s.EntryPath = plugin.Info.Entry
+	}
+	if !validEntry(s.EntryPath) {
 		return errors.New("入口路径必须是设备内的相对路径")
 	}
 	if len(s.Notes) > 2000 || len(s.Group) > 80 || len(s.TrustedCA) > 65536 {
@@ -311,4 +282,9 @@ func validateService(s *Service, cfg Config) error {
 		}
 	}
 	return nil
+}
+
+func validEntry(value string) bool {
+	entry, err := url.Parse(value)
+	return err == nil && strings.HasPrefix(value, "/") && !strings.HasPrefix(value, "//") && !strings.ContainsAny(value, "\\\r\n") && entry.Host == "" && entry.Scheme == "" && !strings.HasPrefix(entry.Path, "/__webconsole/")
 }

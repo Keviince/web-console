@@ -202,7 +202,7 @@ func (a *App) launchRedirect(w http.ResponseWriter, r *http.Request) {
 	p := a.sessions.portal(a.readCookie(r, portalCookie))
 	slug := r.URL.Query().Get("device")
 	s, err := a.store.BySlug(r.Context(), slug)
-	if err != nil || s.Type == "link" {
+	if err != nil || plugins[s.Type] == nil || plugins[s.Type].Info.Mode == modeLink {
 		http.NotFound(w, r)
 		return
 	}

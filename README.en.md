@@ -35,11 +35,14 @@ Built for personal homelabs and self-hosted setups, it brings scattered manageme
 
 ## 🧩 Supported devices
 
+The portal reads device types, entry paths and form options from the backend plugin registry. Plugins ship in the Go binary. Existing device records require no migration. See the [device plugin guide (Chinese)](docs/device-plugins.md) to add a protocol.
+
 | Category | Devices / platforms | Access method |
 | --- | --- | --- |
 | KVM | PiKVM, NanoKVM, BliKVM, GL.iNet KVM | Native authentication, management interface and console proxying |
 | Virtualization | Proxmox VE (PVE), VMware ESXi | Native tickets / sessions and management interface proxying |
 | Networking | OpenWrt, TP-Link Chinese business SLP devices, Xiaomi routers | LuCI or device-native authentication protocols |
+| Additional authentication | CLIProxyAPI, HTTP Basic Auth | Management key or device credentials |
 | Other web interfaces | Manual-login proxy | Dedicated subdomain with the original login flow |
 | Any URL | Direct link | Open the original address in a new tab |
 

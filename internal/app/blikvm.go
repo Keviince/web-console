@@ -18,9 +18,9 @@ type blikvmAdapter struct{}
 const blikvmSessionCookie = "blikvm_session"
 const blikvmAPI = "/api/v1"
 
-var errBliProtocol = errors.New("BliKVM 响应不兼容当前登录协议，请使用原页面手动登录")
-var errBliInteractive = errors.New("BliKVM 要求二次验证，请在原页面手动完成")
-var errBliRateLimit = errors.New("BliKVM 限制了登录尝试，请稍后再试或使用原页面登录")
+var errBliProtocol = &adapterError{errNativeProtocol, "BliKVM 响应不兼容当前登录协议，请使用原页面手动登录"}
+var errBliInteractive = &adapterError{errNativeInteractive, "BliKVM 要求二次验证，请在原页面手动完成"}
+var errBliRateLimit = &adapterError{errNativeRateLimit, "BliKVM 限制了登录尝试，请稍后再试或使用原页面登录"}
 
 type blikvmUser struct {
 	Username string `json:"username"`
@@ -237,4 +237,44 @@ func (a *App) prepareBlikvmPage(ctx context.Context, s Service, g *gatewaySessio
 		logDeviceFailure(a.log, "device session check failed", s, "manual_session_check", err)
 	}
 	return err
+}
+
+func init() {
+	registerPlugin(devicePlugin{
+		Info:  pluginInfo{ID: "blikvm", Label: "BliKVM", Mode: modeAuto, Icon: "monitor", Entry: "/", Description: "远程画面与键鼠控制"},
+		Order: 30, Adapter: blikvmAdapter{},
+		Proxy: proxyHooks{
+			ManualEntry: "/", Clear: clearBlikvmSession, PrivateCookie: blikvmSessionCookie,
+			CanRetry: safeRequest,
+			IsLogout: func(r *http.Request) bool { return r.Method == "POST" && r.URL.Path == blikvmAPI+"/auth/logout" },
+			Apply:    func(r *http.Request, _ Service, _ *gatewaySession) { applyBlikvmAuth(r) },
+			Capture:  captureBlikvmResponse,
+			Prepare:  prepareBlikvmRequest,
+			Rewrite: func(r *http.Request) {
+				r.Header.Del("Username")
+				if r.URL.Path == blikvmAPI+"/auth/login" || r.URL.Path == blikvmAPI+"/auth/logout" {
+					r.Header.Set("Accept-Encoding", "identity")
+				}
+			},
+			Modify: func(resp *http.Response, _ Service, _ *gatewaySession, _ string) error {
+				if strings.HasPrefix(resp.Request.URL.Path, blikvmAPI+"/auth/") {
+					resp.Header.Set("Cache-Control", "no-store")
+				}
+				return nil
+			},
+		},
+	})
+}
+
+func prepareBlikvmRequest(a *App, w http.ResponseWriter, r *http.Request, s Service, g *gatewaySession) (*http.Request, error) {
+	if r.Method == "GET" && documentNavigation(r) {
+		if err := a.prepareBlikvmPage(r.Context(), s, g); err != nil {
+			return nil, err
+		}
+		if !g.manualMode() && r.URL.Path == "/" && s.EntryPath != "/" {
+			http.Redirect(w, r, s.EntryPath, http.StatusSeeOther)
+			return nil, nil
+		}
+	}
+	return r, nil
 }

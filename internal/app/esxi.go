@@ -254,3 +254,160 @@ func (esxiAdapter) Expired(resp *http.Response) bool {
 	root, err := decodeSOAP(responsePrefix(resp, 64<<10))
 	return err == nil && soapFault(root, "NotAuthenticated")
 }
+
+const esxiBootstrap = `
+ let state={};try{state=JSON.parse(localStorage.getItem('vmware_esx_host_state')||'{}')||{};}catch{}
+ const host=location.hostname+':'+(location.port||(location.protocol==='https:'?'443':'80'));
+ const session=config.csrf+':'+config.generation;
+ if(state.webconsoleSession!==session){state.filters=[];state.longpoll_version='';}
+ state.webconsoleSession=session;
+ state.vmware_esx_host=host;state.hostname=location.hostname;state.csrf_token=marker;
+ localStorage.setItem('vmware_esx_host_state',JSON.stringify(state));cookie('vmware_esx_host',host);
+`
+
+func esxiBody(r *http.Request, b []byte, s Service, g *gatewaySession, info *nativeRequestInfo) []byte {
+	root, err := decodeSOAP(b)
+	if err == nil && len(root.child("Body").Children) == 1 {
+		info.Operation = root.child("Body").Children[0].Name
+		info.Login, info.Logout = info.Operation == "Login", info.Operation == "Logout"
+		switch info.Operation {
+		case "RetrieveServiceContent", "RetrieveProperties", "RetrievePropertiesEx", "ContinueRetrievePropertiesEx", "WaitForUpdates", "WaitForUpdatesEx", "SessionIsActive":
+			info.Safe = true
+		}
+		if info.Operation == "SessionIsActive" || info.Operation == "TerminateSession" {
+			auth := nativeSession(&http.Client{Jar: g.Jar}, s)
+			if auth.SessionID != "" {
+				b = bytes.ReplaceAll(b, []byte(">"+nativeBrowserMarker+"<"), []byte(">"+xmlValue(auth.SessionID)+"<"))
+			}
+		}
+		if !info.Login {
+			auth := nativeSession(&http.Client{Jar: g.Jar}, s)
+			visitESXiReferences(root, func(reference string) {
+				if original := auth.References[reference]; original != "" {
+					b = replaceXMLLeaf(b, reference, original)
+				}
+			})
+		}
+	}
+
+	return b
+}
+
+func esxiAuth(r *http.Request, s Service, g *gatewaySession) {
+	auth := nativeSession(&http.Client{Jar: g.Jar}, s)
+	r.Header.Del("X-Vsphere-Proxy")
+	r.Header.Del("VMware-CSRF-Token")
+	if auth.CSRF != "" {
+		r.Header.Set("VMware-CSRF-Token", auth.CSRF)
+	}
+}
+
+func captureESXiResponse(resp *http.Response, s Service, g *gatewaySession) error {
+	if resp.StatusCode != 200 || !esxiSDKPath(resp.Request.URL.Path) || resp.Request.Method != "POST" {
+		return nil
+	}
+	info := nativeInfo(resp.Request)
+	b := responsePrefix(resp, (4<<20)+1)
+	if len(b) > 4<<20 {
+		return nil
+	}
+	root, err := decodeSOAP(b)
+	if err != nil {
+		return err
+	}
+	g.authMu.Lock()
+	c := &http.Client{Jar: g.Jar}
+	auth := nativeSession(c, s)
+	if info.Operation == "RetrieveServiceContent" {
+		if value := root.value("sessionManager"); value != "" {
+			auth.SessionManager = value
+		}
+		if value := root.value("propertyCollector"); value != "" {
+			auth.PropertyCollector = value
+		}
+		if value := root.value("apiVersion"); esxiVersionPattern.MatchString(value) {
+			auth.Version = value
+		}
+	}
+	if info.Login {
+		session := root.find("LoginResponse").find("returnval")
+		if session != nil {
+			auth.References = nil
+			auth.Username, auth.SessionID = session.value("userName"), session.value("key")
+			u, _ := url.Parse(s.UpstreamURL + "/sdk")
+			for _, cookie := range g.Jar.Cookies(u) {
+				if cookie.Name == "vmware_soap_session" {
+					auth.Token = cookie.Value
+				}
+			}
+			g.Version++
+		}
+	}
+	// ESXi embeds the current session key in managed-object IDs such as
+	// session[uuid]...ContainerView. Remember complete IDs so subsequent SOAP
+	// references can be restored without rewriting names or other user data.
+	visitESXiReferences(root, func(reference string) {
+		if auth.SessionID != "" && strings.Contains(reference, auth.SessionID) {
+			masked := strings.ReplaceAll(reference, auth.SessionID, nativeBrowserMarker)
+			if auth.References == nil {
+				auth.References = map[string]string{}
+			}
+			auth.References[masked] = reference
+			b = replaceXMLLeaf(b, reference, masked)
+		}
+	})
+	saveNativeSession(c, s, auth)
+	g.authMu.Unlock()
+	for _, secret := range []string{auth.Token, auth.SessionID} {
+		if secret != "" {
+			b = replaceXMLLeaf(b, secret, nativeBrowserMarker)
+		}
+	}
+	replaceResponseBody(resp, b)
+	return nil
+}
+
+func replaceXMLLeaf(b []byte, from, to string) []byte {
+	return bytes.ReplaceAll(b, []byte(">"+xmlValue(from)+"<"), []byte(">"+xmlValue(to)+"<"))
+}
+
+func visitESXiReferences(root *soapNode, visit func(string)) {
+	if root == nil {
+		return
+	}
+	for _, attr := range root.Attr {
+		if attr.Name.Local == "type" && (attr.Name.Space == "" || attr.Value == "ManagedObjectReference" || strings.HasSuffix(attr.Value, ":ManagedObjectReference")) && len(root.Children) == 0 {
+			visit(root.Text)
+			break
+		}
+	}
+	for _, child := range root.Children {
+		visitESXiReferences(child, visit)
+	}
+}
+
+func init() {
+	profile := nativeProfile{
+		Bootstrap: esxiBootstrap, InitSession: (*App).ensureESXiCSRF,
+		Redirect:    func(path string) bool { return path == "/" },
+		InspectPath: esxiSDKPath, Body: esxiBody, OnResponse: captureESXiResponse,
+	}
+	registerPlugin(devicePlugin{
+		Info:  pluginInfo{ID: "esxi", Label: "ESXi", Mode: modeAuto, Icon: "server", Entry: "/ui/", Description: "虚拟机与主机管理"},
+		Order: 70, Adapter: esxiAdapter{},
+		Proxy: profile.hooks(proxyHooks{Apply: esxiAuth, CanRetry: safeDeviceRequest, SessionCookie: "vmware_soap_session",
+			BrowserCookie: func(c *http.Cookie) bool { return c.Name != "vmware_soap_session" },
+		}),
+	})
+}
+
+func (a *App) ensureESXiCSRF(s Service, g *gatewaySession) {
+	g.authMu.Lock()
+	defer g.authMu.Unlock()
+	c := &http.Client{Jar: g.Jar}
+	auth := nativeSession(c, s)
+	if auth.CSRF == "" {
+		auth.CSRF = token()
+		saveNativeSession(c, s, auth)
+	}
+}

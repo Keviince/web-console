@@ -13,16 +13,14 @@ import (
 
 // Static credentials stay in the server-side gateway session. No background
 // retries: a rejected password/key cannot be renewed by resending it.
-type headerAdapter struct{}
+type headerAdapter struct{ management bool }
 
-func headerKind(kind string) bool { return kind == "basic" || kind == "cpa" }
-
-func (headerAdapter) Login(_ context.Context, c *http.Client, s Service, cred Credentials) error {
-	if cred.Password == "" || strings.ContainsAny(cred.Password, "\r\n") && s.Type == "cpa" {
+func (h headerAdapter) Login(_ context.Context, c *http.Client, s Service, cred Credentials) error {
+	if cred.Password == "" || strings.ContainsAny(cred.Password, "\r\n") && h.management {
 		return errLogin
 	}
 	header := "Bearer " + strings.TrimSpace(cred.Password)
-	if s.Type == "basic" {
+	if !h.management {
 		if cred.Username == "" || strings.Contains(cred.Username, ":") {
 			return errors.New("Basic Auth 用户名不能为空或包含冒号")
 		}
@@ -32,13 +30,13 @@ func (headerAdapter) Login(_ context.Context, c *http.Client, s Service, cred Cr
 	return nil
 }
 
-func (headerAdapter) Check(ctx context.Context, c *http.Client, s Service) error {
+func (h headerAdapter) Check(ctx context.Context, c *http.Client, s Service) error {
 	value := nativeSession(c, s).Token
 	if value == "" {
 		return errNeedsLogin
 	}
 	path := s.EntryPath
-	if s.Type == "cpa" {
+	if h.management {
 		path = "/v8/management/config"
 	}
 	r, err := http.NewRequestWithContext(ctx, "GET", s.UpstreamURL+path, nil)
@@ -59,7 +57,7 @@ func (headerAdapter) Check(ctx context.Context, c *http.Client, s Service) error
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return errNativeProtocol
 	}
-	if s.Type == "cpa" {
+	if h.management {
 		var obj map[string]json.RawMessage
 		if json.NewDecoder(http.MaxBytesReader(nil, resp.Body, 16<<20)).Decode(&obj) != nil || obj == nil {
 			return errNativeProtocol
@@ -73,7 +71,7 @@ func (headerAdapter) Logout(_ context.Context, c *http.Client, s Service) error 
 }
 func (headerAdapter) Expired(*http.Response) bool { return false }
 
-func applyHeaderAuth(r *http.Request, s Service, g *gatewaySession) {
+func (h headerAdapter) apply(r *http.Request, s Service, g *gatewaySession) {
 	g.authMu.Lock()
 	defer g.authMu.Unlock()
 	if g.Manual || g.LastError != nil {
@@ -84,7 +82,7 @@ func applyHeaderAuth(r *http.Request, s Service, g *gatewaySession) {
 		r.Header.Del("Authorization")
 		return
 	}
-	if s.Type == "cpa" {
+	if h.management {
 		// Only substitute our placeholder on CPA management requests.
 		if r.Header.Get("Authorization") != "Bearer "+nativeBrowserMarker {
 			return
@@ -176,4 +174,32 @@ func bridgeCPA(resp *http.Response, g *gatewaySession) {
 	if pos >= 0 {
 		replaceResponseBody(resp, bytes.Join([][]byte{data[:pos], []byte(script), data[pos:]}, nil))
 	}
+}
+
+func init() {
+	basic := webProxyHooks()
+	basicAuth := headerAdapter{}
+	basic.Apply = basicAuth.apply
+	registerPlugin(devicePlugin{
+		Info:  pluginInfo{ID: "basic", NoUserColon: true, Label: "HTTP Basic Auth", Icon: "lock", Mode: modeAuto, Entry: "/", Hint: "工作台会向此设备发送 HTTP Basic 认证信息。建议使用 HTTPS，并将入口路径设为需要认证的页面。"},
+		Order: 110, Adapter: basicAuth, Proxy: basic,
+	})
+	cpa := webProxyHooks()
+	management := headerAdapter{management: true}
+	cpa.Apply = management.apply
+	cpa.Modify = func(resp *http.Response, s Service, g *gatewaySession, origin string) error {
+		path := resp.Request.URL.Path
+		if path != "/management.html" && path != cpaUsageDashboard {
+			return nil
+		}
+		if err := rewriteManualProxyResponse(resp, s, origin); err != nil {
+			return err
+		}
+		bridgeCPA(resp, g)
+		return nil
+	}
+	registerPlugin(devicePlugin{
+		Info:  pluginInfo{ID: "cpa", Label: "CLIProxyAPI", Icon: "server", Mode: modeAuto, Entry: "/management.html", FixedUser: "management", SecretLabel: "管理密钥", Hint: "填写服务根地址，默认打开 /management.html。管理密钥仅由服务器发送给管理接口。"},
+		Order: 100, Adapter: management, Proxy: cpa,
+	})
 }

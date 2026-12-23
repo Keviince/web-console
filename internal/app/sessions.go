@@ -218,3 +218,9 @@ func (s *sessionStore) prune() {
 		}
 	}
 }
+
+func (g *gatewaySession) manualMode() bool {
+	g.authMu.Lock()
+	defer g.authMu.Unlock()
+	return g.Manual
+}

@@ -99,18 +99,14 @@ func deviceFailureReason(err error) string {
 		return "session_expired"
 	case errors.Is(err, errLogin):
 		return "login_rejected"
-	case errors.Is(err, errNanoInteractive), errors.Is(err, errBliInteractive), errors.Is(err, errNativeInteractive), errors.Is(err, errGLInteractive):
+	case errors.Is(err, errNativeInteractive):
 		return "interactive_auth_required"
-	case errors.Is(err, errBliRateLimit), errors.Is(err, errNativeRateLimit), errors.Is(err, errGLRateLimit):
+	case errors.Is(err, errNativeRateLimit):
 		return "login_rate_limited"
-	case errors.Is(err, errBliProtocol), errors.Is(err, errNativeProtocol), errors.Is(err, errGLProtocol):
+	case errors.Is(err, errNativeProtocol):
 		return "unsupported_login_protocol"
 	case errors.Is(err, sql.ErrNoRows):
 		return "credentials_missing"
-	}
-	var limited *nanoRateLimitError
-	if errors.As(err, &limited) {
-		return "login_rate_limited"
 	}
 	return "device_operation_failed"
 }
@@ -134,6 +130,10 @@ func (a *App) deviceTestError(w http.ResponseWriter, s Service, stage string, er
 }
 
 func checkDeviceConnection(ctx context.Context, service Service, credentials func() (Credentials, error)) (string, error) {
+	plugin := plugins[service.Type]
+	if plugin == nil || plugin.Info.Mode == modeLink {
+		return "plugin", errPluginUnavailable
+	}
 	ss := newSessions()
 	p := ss.addPortal("test", "test", time.Minute)
 	g := ss.redeem(ss.ticket(p, service.ID), service.ID)
@@ -143,7 +143,7 @@ func checkDeviceConnection(ctx context.Context, service Service, credentials fun
 		return "transport", err
 	}
 	defer client.Transport.(*http.Transport).CloseIdleConnections()
-	if service.Type == "proxy" {
+	if plugin.Info.Mode == modeManual {
 		// Reachability only: do not submit credentials, follow redirects, or logout.
 		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 		response, err := call(ctx, client, "GET", service.UpstreamURL+service.EntryPath, nil)
@@ -156,19 +156,16 @@ func checkDeviceConnection(ctx context.Context, service Service, credentials fun
 		}
 		return "connection", nil
 	}
-	if service.Type == "pikvm" && strings.HasPrefix(service.UpstreamURL, "http://") {
-		// Detect an HTTPS-only endpoint before submitting stored credentials.
-		response, err := call(ctx, client, "GET", service.UpstreamURL+"/api/auth/check", nil)
-		if err != nil {
+	if plugin.Preflight != nil {
+		if err := plugin.Preflight(ctx, client, service); err != nil {
 			return "preflight", err
 		}
-		finish(response)
 	}
 	cred, err := credentials()
 	if err != nil {
 		return "credentials", err
 	}
-	adapter := adapterFor(service.Type)
+	adapter := plugin.Adapter
 	if err := adapter.Login(ctx, client, service, cred); err != nil {
 		return "login", err
 	}
@@ -195,7 +192,7 @@ func TestStoredDevice(ctx context.Context, cfg Config, slug string, log *slog.Lo
 	if err != nil {
 		return errors.New("未找到指定设备，请使用设备的访问子域名标识")
 	}
-	if service.Type == "link" {
+	if plugins[service.Type] != nil && plugins[service.Type].Info.Mode == modeLink {
 		return errors.New("普通链接不进行自动登录测试")
 	}
 	stage, err := checkDeviceConnection(ctx, service, func() (Credentials, error) { return store.Credentials(ctx, service.ID) })

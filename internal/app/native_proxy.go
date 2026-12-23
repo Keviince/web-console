@@ -3,12 +3,9 @@ package app
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"io"
 	"net/http"
-	"net/url"
 	"strconv"
-	"strings"
 )
 
 type nativeRequestKey struct{}
@@ -28,17 +25,14 @@ func setRequestBody(r *http.Request, b []byte) {
 	r.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(b)), nil }
 }
 
-func prepareNativeRequest(r *http.Request, s Service, g *gatewaySession) *http.Request {
+type inspectBody func(*http.Request, []byte, Service, *gatewaySession, *nativeRequestInfo) []byte
+
+func (n nativeProfile) prepareRequest(r *http.Request, s Service, g *gatewaySession) *http.Request {
 	info := nativeRequestInfo{}
-	if s.Type == "glinet" {
-		info.Login = r.Method == "POST" && r.URL.Path == "/api/auth/login"
-		info.Logout = r.Method == "POST" && r.URL.Path == "/api/auth/logout"
+	if n.Classify != nil {
+		n.Classify(r, &info)
 	}
-	if s.Type == "xiaomi" {
-		info.Login = r.Method == "POST" && r.URL.Path == "/cgi-bin/luci/api/xqsystem/login"
-		info.Logout = strings.HasSuffix(r.URL.Path, "/web/logout") || strings.HasSuffix(r.URL.Path, "/api/xqsystem/logout")
-	}
-	inspect := r.Method == "POST" && r.Body != nil && (s.Type == "pve" && pveLoginPath(r.URL.Path) || s.Type == "esxi" && esxiSDKPath(r.URL.Path) || s.Type == "tplink" && (r.URL.Path == "/" || strings.HasSuffix(r.URL.Path, "/ds")))
+	inspect := r.Method == "POST" && r.Body != nil && n.InspectPath != nil && n.InspectPath(r.URL.Path)
 	if inspect {
 		original := r.Body
 		b, err := io.ReadAll(io.LimitReader(original, (2<<20)+1))
@@ -47,52 +41,7 @@ func prepareNativeRequest(r *http.Request, s Service, g *gatewaySession) *http.R
 			return r.WithContext(context.WithValue(r.Context(), nativeRequestKey{}, info))
 		}
 		_ = original.Close()
-		if s.Type == "pve" {
-			info.Login = true
-			form, err := url.ParseQuery(string(b))
-			if err == nil && form.Get("password") == nativeBrowserMarker {
-				auth := nativeSession(&http.Client{Jar: g.Jar}, s)
-				if auth.Token != "" {
-					form.Set("password", auth.Token)
-					b = []byte(form.Encode())
-				}
-			}
-		} else if s.Type == "esxi" {
-			root, err := decodeSOAP(b)
-			if err == nil && len(root.child("Body").Children) == 1 {
-				info.Operation = root.child("Body").Children[0].Name
-				info.Login, info.Logout = info.Operation == "Login", info.Operation == "Logout"
-				switch info.Operation {
-				case "RetrieveServiceContent", "RetrieveProperties", "RetrievePropertiesEx", "ContinueRetrievePropertiesEx", "WaitForUpdates", "WaitForUpdatesEx", "SessionIsActive":
-					info.Safe = true
-				}
-				if info.Operation == "SessionIsActive" || info.Operation == "TerminateSession" {
-					auth := nativeSession(&http.Client{Jar: g.Jar}, s)
-					if auth.SessionID != "" {
-						b = bytes.ReplaceAll(b, []byte(">"+nativeBrowserMarker+"<"), []byte(">"+xmlValue(auth.SessionID)+"<"))
-					}
-				}
-				if !info.Login {
-					auth := nativeSession(&http.Client{Jar: g.Jar}, s)
-					visitESXiReferences(root, func(reference string) {
-						if original := auth.References[reference]; original != "" {
-							b = replaceXMLLeaf(b, reference, original)
-						}
-					})
-				}
-			}
-		} else if s.Type == "tplink" {
-			var data map[string]json.RawMessage
-			if json.Unmarshal(b, &data) == nil {
-				var method string
-				_ = json.Unmarshal(data["method"], &method)
-				info.Login = r.URL.Path == "/" && method == "do" && data["login"] != nil
-				var system map[string]json.RawMessage
-				_ = json.Unmarshal(data["system"], &system)
-				info.Logout = method == "do" && system["logout"] != nil
-				info.Safe = strings.HasSuffix(r.URL.Path, "/ds") && method == "get" && safeSLPRead(data)
-			}
-		}
+		b = n.Body(r, b, s, g, &info)
 		setRequestBody(r, b)
 	}
 	return r.WithContext(context.WithValue(r.Context(), nativeRequestKey{}, info))
@@ -100,59 +49,8 @@ func prepareNativeRequest(r *http.Request, s Service, g *gatewaySession) *http.R
 
 // Only the native read selectors qualify; arbitrary do/set payloads, mixed
 // operations or unknown request fields are never replayed.
-func safeSLPRead(data map[string]json.RawMessage) bool {
-	if len(data) < 2 {
-		return false
-	}
-	for key, value := range data {
-		if key == "method" {
-			continue
-		}
-		var fields map[string]json.RawMessage
-		if json.Unmarshal(value, &fields) != nil || len(fields) == 0 {
-			return false
-		}
-		for selector := range fields {
-			if selector != "name" && selector != "table" {
-				return false
-			}
-			var one string
-			var list []string
-			if json.Unmarshal(fields[selector], &one) != nil && json.Unmarshal(fields[selector], &list) != nil {
-				return false
-			}
-		}
-	}
-	return true
-}
-
 func safeDeviceRequest(r *http.Request) bool {
 	return safeRequest(r) || nativeInfo(r).Safe && r.GetBody != nil
-}
-
-func applyNativeAuth(r *http.Request, s Service, g *gatewaySession) {
-	c := &http.Client{Jar: g.Jar}
-	auth := nativeSession(c, s)
-	switch s.Type {
-	case "glinet":
-		applyGlinetAuth(r, s, g)
-	case "pve":
-		r.Header.Del("CSRFPreventionToken")
-		if auth.CSRF != "" {
-			r.Header.Set("CSRFPreventionToken", auth.CSRF)
-		}
-	case "esxi":
-		r.Header.Del("X-Vsphere-Proxy")
-		r.Header.Del("VMware-CSRF-Token")
-		if auth.CSRF != "" {
-			r.Header.Set("VMware-CSRF-Token", auth.CSRF)
-		}
-	case "tplink", "xiaomi":
-		if auth.Token != "" {
-			r.URL.Path = stokPath.ReplaceAllString(r.URL.Path, "${1}"+auth.Token+"${3}")
-			r.URL.RawPath = ""
-		}
-	}
 }
 
 func replaceResponseBody(resp *http.Response, b []byte) {
@@ -166,164 +64,15 @@ func replaceResponseBody(resp *http.Response, b []byte) {
 	}
 }
 
-func captureRouterLogin(resp *http.Response, s Service, g *gatewaySession) error {
-	if resp.StatusCode != 200 {
-		return nil
-	}
-	b := responsePrefix(resp, (128<<10)+1)
-	if len(b) > 128<<10 {
-		return errNativeProtocol
-	}
-	var envelope map[string]json.RawMessage
-	if json.Unmarshal(b, &envelope) != nil {
-		return errNativeProtocol
-	}
-	auth := nativeAuth{}
-	if s.Type == "tplink" {
-		var result tplinkResponse
-		if json.Unmarshal(b, &result) != nil || result.Code == nil {
-			return errNativeProtocol
-		}
-		if *result.Code != 0 {
-			return nil
-		}
-		if !nativeTokenPattern.MatchString(result.Stok) {
-			return errNativeProtocol
-		}
-		auth.Token = result.Stok
-		envelope["stok"], _ = json.Marshal(nativeBrowserMarker)
-	} else {
-		var result xiaomiResponse
-		if json.Unmarshal(b, &result) != nil || result.Code == nil {
-			return errNativeProtocol
-		}
-		if *result.Code != 0 {
-			return nil
-		}
-		if !nativeTokenPattern.MatchString(result.Token) {
-			return errNativeProtocol
-		}
-		path, err := xiaomiReturnPath(result.URL, s)
-		if err != nil {
-			return err
-		}
-		auth.Token, auth.Username = result.Token, "admin"
-		envelope["token"], _ = json.Marshal(nativeBrowserMarker)
-		envelope["url"], _ = json.Marshal(path)
-	}
-	g.authMu.Lock()
-	saveNativeSession(&http.Client{Jar: g.Jar}, s, auth)
-	g.Version++
-	g.authMu.Unlock()
-	out, _ := json.Marshal(envelope)
-	replaceResponseBody(resp, out)
-	return nil
-}
-
-func captureESXiResponse(resp *http.Response, s Service, g *gatewaySession) error {
-	if resp.StatusCode != 200 || !esxiSDKPath(resp.Request.URL.Path) || resp.Request.Method != "POST" {
-		return nil
-	}
+func (n nativeProfile) capture(resp *http.Response, s Service, g *gatewaySession) error {
 	info := nativeInfo(resp.Request)
-	b := responsePrefix(resp, (4<<20)+1)
-	if len(b) > 4<<20 {
-		return nil
-	}
-	root, err := decodeSOAP(b)
-	if err != nil {
-		return err
-	}
-	g.authMu.Lock()
-	c := &http.Client{Jar: g.Jar}
-	auth := nativeSession(c, s)
-	if info.Operation == "RetrieveServiceContent" {
-		if value := root.value("sessionManager"); value != "" {
-			auth.SessionManager = value
-		}
-		if value := root.value("propertyCollector"); value != "" {
-			auth.PropertyCollector = value
-		}
-		if value := root.value("apiVersion"); esxiVersionPattern.MatchString(value) {
-			auth.Version = value
-		}
-	}
-	if info.Login {
-		session := root.find("LoginResponse").find("returnval")
-		if session != nil {
-			auth.References = nil
-			auth.Username, auth.SessionID = session.value("userName"), session.value("key")
-			u, _ := url.Parse(s.UpstreamURL + "/sdk")
-			for _, cookie := range g.Jar.Cookies(u) {
-				if cookie.Name == "vmware_soap_session" {
-					auth.Token = cookie.Value
-				}
-			}
-			g.Version++
-		}
-	}
-	// ESXi embeds the current session key in managed-object IDs such as
-	// session[uuid]...ContainerView. Remember complete IDs so subsequent SOAP
-	// references can be restored without rewriting names or other user data.
-	visitESXiReferences(root, func(reference string) {
-		if auth.SessionID != "" && strings.Contains(reference, auth.SessionID) {
-			masked := strings.ReplaceAll(reference, auth.SessionID, nativeBrowserMarker)
-			if auth.References == nil {
-				auth.References = map[string]string{}
-			}
-			auth.References[masked] = reference
-			b = replaceXMLLeaf(b, reference, masked)
-		}
-	})
-	saveNativeSession(c, s, auth)
-	g.authMu.Unlock()
-	for _, secret := range []string{auth.Token, auth.SessionID} {
-		if secret != "" {
-			b = replaceXMLLeaf(b, secret, nativeBrowserMarker)
-		}
-	}
-	replaceResponseBody(resp, b)
-	return nil
-}
-
-func replaceXMLLeaf(b []byte, from, to string) []byte {
-	return bytes.ReplaceAll(b, []byte(">"+xmlValue(from)+"<"), []byte(">"+xmlValue(to)+"<"))
-}
-
-func visitESXiReferences(root *soapNode, visit func(string)) {
-	if root == nil {
-		return
-	}
-	for _, attr := range root.Attr {
-		if attr.Name.Local == "type" && (attr.Name.Space == "" || attr.Value == "ManagedObjectReference" || strings.HasSuffix(attr.Value, ":ManagedObjectReference")) && len(root.Children) == 0 {
-			visit(root.Text)
-			break
-		}
-	}
-	for _, child := range root.Children {
-		visitESXiReferences(child, visit)
-	}
-}
-
-func (t *deviceRoundTripper) captureNativeResponse(resp *http.Response) error {
-	s, g := t.service, t.session
-	info := nativeInfo(resp.Request)
-	if s.Type == "glinet" && info.Login {
-		if err := captureGlinetLogin(resp, s, g); err != nil {
+	if n.OnLogin != nil && info.Login {
+		if err := n.OnLogin(resp, s, g); err != nil {
 			return err
 		}
 	}
-	if s.Type == "pve" && info.Login {
-		if err := capturePVELogin(resp, s, g); err != nil {
-			return err
-		}
-	}
-	if (s.Type == "tplink" || s.Type == "xiaomi") && info.Login {
-		if err := captureRouterLogin(resp, s, g); err != nil {
-			return err
-		}
-	}
-	if s.Type == "esxi" {
-		if err := captureESXiResponse(resp, s, g); err != nil {
+	if n.OnResponse != nil {
+		if err := n.OnResponse(resp, s, g); err != nil {
 			return err
 		}
 	}
@@ -337,6 +86,64 @@ func (t *deviceRoundTripper) captureNativeResponse(resp *http.Response) error {
 	}
 	if info.Login && nativeSession(&http.Client{Jar: g.Jar}, s).Token != "" {
 		resp.Header.Add("Set-Cookie", (&http.Cookie{Name: "wc_native_manual", Path: "/", MaxAge: -1}).String())
+	}
+	return nil
+}
+
+// nativeProfile composes the shared native session and page bridge with
+// protocol-specific request inspection, authentication and response capture.
+type nativeProfile struct {
+	Bootstrap              string
+	Redirect               func(string) bool
+	InitSession            func(*App, Service, *gatewaySession)
+	Classify               func(*http.Request, *nativeRequestInfo)
+	InspectPath            func(string) bool
+	Body                   inspectBody
+	OnLogin                func(*http.Response, Service, *gatewaySession) error
+	OnResponse             func(*http.Response, Service, *gatewaySession) error
+	MaskBody, MaskLocation bool
+	Cache                  func(*http.Response)
+}
+
+func (n nativeProfile) hooks(h proxyHooks) proxyHooks {
+	if (n.InspectPath == nil) != (n.Body == nil) {
+		panic("native body inspection requires a path filter and a handler")
+	}
+	h.Internal = n.serveBridge
+	h.Clear = clearNativeSession
+	h.Rewrite = func(r *http.Request) { r.Header.Set("Accept-Encoding", "identity") }
+	h.IsLogout = func(r *http.Request) bool { return nativeInfo(r).Logout }
+	h.Prepare = n.prepare
+	h.Capture = n.capture
+	h.Modify = n.modify
+	return h
+}
+
+func (n nativeProfile) prepare(a *App, w http.ResponseWriter, r *http.Request, s Service, g *gatewaySession) (*http.Request, error) {
+	a.consumeNativeLogoutMarker(w, r, s, g)
+	if r.Method == "GET" && documentNavigation(r) {
+		if err := a.prepareNativePage(r, s, g); err != nil {
+			return nil, err
+		}
+		if n.Redirect != nil && n.Redirect(r.URL.Path) && !g.manualMode() && r.URL.RequestURI() != s.EntryPath {
+			http.Redirect(w, r, s.EntryPath, http.StatusSeeOther)
+			return nil, nil
+		}
+	}
+	if n.InitSession != nil {
+		n.InitSession(a, s, g)
+	}
+	return n.prepareRequest(r, s, g), nil
+}
+func (n nativeProfile) modify(resp *http.Response, s Service, g *gatewaySession, _ string) error {
+	if n.Cache != nil {
+		n.Cache(resp)
+	}
+	if err := bridgeDocument(resp, s, g, n.MaskBody); err != nil {
+		return err
+	}
+	if location := resp.Header.Get("Location"); n.MaskLocation && location != "" {
+		resp.Header.Set("Location", nativeRedirectLocation(location, s, g))
 	}
 	return nil
 }

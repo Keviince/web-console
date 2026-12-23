@@ -31,7 +31,7 @@ type nanoResponse struct {
 	} `json:"data"`
 }
 
-var errNanoInteractive = errors.New("NanoKVM 要求二次验证，请在原页面手动完成")
+var errNanoInteractive = &adapterError{errNativeInteractive, "NanoKVM 要求二次验证，请在原页面手动完成"}
 
 func nanoRead(resp *http.Response) (nanoResponse, error) {
 	defer resp.Body.Close()
@@ -151,6 +151,39 @@ func (nanokvmAdapter) Logout(_ context.Context, _ *http.Client, _ Service) error
 
 type nanoRateLimitError struct{ retry time.Duration }
 
+func (e *nanoRateLimitError) RetryDelay() time.Duration { return e.retry }
+func (*nanoRateLimitError) Unwrap() error               { return errNativeRateLimit }
 func (*nanoRateLimitError) Error() string {
 	return "NanoKVM 限制了登录尝试，请稍后再试或使用原页面登录"
+}
+
+func (a *App) publishNanoMarker(header http.Header, expires time.Time) {
+	cookie := &http.Cookie{Name: "nano-kvm-auth", Value: "1", Path: "/", Secure: !a.cfg.DevHTTP, SameSite: http.SameSiteStrictMode, Expires: expires}
+	header.Add("Set-Cookie", cookie.String())
+}
+
+func init() {
+	registerPlugin(devicePlugin{
+		Info:  pluginInfo{ID: "nanokvm", Label: "NanoKVM", Mode: modeAuto, Icon: "monitor", Entry: "/#/", Description: "远程画面与键鼠控制"},
+		Order: 20, Adapter: nanokvmAdapter{},
+		Proxy: proxyHooks{
+			CanRetry: safeRequest,
+			IsLogout: func(r *http.Request) bool { return r.Method == "POST" && r.URL.Path == "/api/auth/logout" },
+			Publish: func(a *App, h http.Header, _ Service, g *gatewaySession, _ *url.URL) {
+				a.publishNanoMarker(h, g.Expires)
+			},
+			Prepare: prepareNanoPage,
+		},
+	})
+}
+
+// Restore the hash router's marker only after a real session check.
+func prepareNanoPage(a *App, w http.ResponseWriter, r *http.Request, s Service, g *gatewaySession) (*http.Request, error) {
+	if r.Method == "GET" && r.URL.Path == "/" && documentNavigation(r) && !g.manualMode() {
+		if err := a.ensureLogin(r.Context(), s, g, nil); err != nil {
+			return nil, err
+		}
+		a.publishNanoMarker(w.Header(), g.Expires)
+	}
+	return r, nil
 }

@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
-	"strings"
 )
 
 const nativeAuthCookie = "wc_native_session"
@@ -30,10 +29,6 @@ type nativeAuth struct {
 	SessionManager    string            `json:"sessionManager,omitempty"`
 	PropertyCollector string            `json:"propertyCollector,omitempty"`
 	References        map[string]string `json:"references,omitempty"`
-}
-
-func quickLoginKind(kind string) bool {
-	return kind == "pve" || kind == "esxi" || kind == "tplink" || kind == "xiaomi" || kind == "glinet"
 }
 
 func nativeSession(c *http.Client, s Service) nativeAuth {
@@ -59,11 +54,8 @@ func saveNativeSession(c *http.Client, s Service, auth nativeAuth) {
 func clearNativeSession(c *http.Client, s Service) {
 	saveNativeSession(c, s, nativeAuth{})
 	u, _ := url.Parse(s.UpstreamURL + "/")
-	for _, name := range []string{"PVEAuthCookie", "vmware_soap_session"} {
-		c.Jar.SetCookies(u, []*http.Cookie{{Name: name, Path: "/", MaxAge: -1}})
-	}
-	if s.Type == "glinet" {
-		c.Jar.SetCookies(u, []*http.Cookie{{Name: "auth_token", Path: "/", MaxAge: -1}})
+	if p := plugins[s.Type]; p != nil && p.Proxy.SessionCookie != "" {
+		c.Jar.SetCookies(u, []*http.Cookie{{Name: p.Proxy.SessionCookie, Path: "/", MaxAge: -1}})
 	}
 }
 
@@ -105,8 +97,4 @@ func responsePrefix(resp *http.Response, limit int64) []byte {
 	b, _ := io.ReadAll(io.LimitReader(original, limit))
 	resp.Body = &prefixReadCloser{Reader: io.MultiReader(bytes.NewReader(b), original), Closer: original}
 	return b
-}
-
-func pveChallenge(ticket string) bool {
-	return strings.HasPrefix(ticket, "PVE:!tfa!") || strings.HasPrefix(ticket, "PVE:tfa!")
 }

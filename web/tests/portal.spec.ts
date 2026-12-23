@@ -1,4 +1,5 @@
 import { test, expect, type Page } from '@playwright/test'
+import { readFileSync } from 'node:fs'
 
 const devices = [
   { id: 'kvm', name: '主机 PiKVM', slug: 'pikvm', type: 'pikvm', upstreamUrl: 'https://192.168.1.100', entryPath: '/kvm/', group: '机房设备', notes: '主服务器远程控制', hasCredentials: true },
@@ -10,6 +11,7 @@ async function fixture(page: Page) {
   await page.route('**/api/**', async route => {
     const req = route.request(), path = new URL(req.url()).pathname
     let body: unknown = {}
+    if (path === '/api/device-plugins') return route.fulfill({ json: JSON.parse(readFileSync(process.env.WEBCONSOLE_PLUGINS_BROWSER_FIXTURE!, 'utf8')) })
     if (path === '/api/me') body = { name: 'Admin', csrfToken: 'fixture-csrf', deviceDomain: 'console.xxx.com' }
     else if (path === '/api/services' && req.method() === 'GET') body = items
     else if (path === '/api/services' && req.method() === 'POST') {
@@ -244,4 +246,49 @@ test('manual proxy hides credentials and keeps domain and entry configuration', 
   const card = page.locator('.device-card').filter({ hasText: '手动登录路由器' })
   await expect(card).toContainText('代理访问 · 手动登录')
   await expect(page.locator('.stat').filter({ hasText: '自动登录已配置' }).locator('strong')).toHaveText('02')
+})
+
+test('a backend-only plugin supplies fields, defaults and filters', async ({ page }) => {
+  await fixture(page)
+  await page.goto('/')
+  await page.getByRole('button', {name:'添加设备'}).click()
+  const dialog = page.getByRole('dialog')
+  const selectBox = dialog.getByRole('button', { name: 'Example Box' })
+  await selectBox.click()
+  await expect(dialog.getByLabel('账号')).toHaveValue('admin')
+  await expect(dialog.getByLabel('控制台版本')).toHaveValue('v1')
+  await dialog.getByLabel('控制台版本').selectOption('v2')
+  await dialog.getByLabel('密码', {exact:true}).fill('must-be-cleared')
+  await dialog.getByRole('button', {name: 'OpenWrt'}).click()
+  await expect(dialog.getByLabel('控制台版本')).toHaveCount(0)
+  await expect(dialog.getByLabel('密码', {exact:true})).toHaveValue('')
+  await selectBox.click()
+  await expect(dialog.getByLabel('控制台版本')).toHaveValue('v1')
+  await dialog.getByLabel('控制台版本').selectOption('v2')
+  await dialog.getByLabel('设备名称').fill('Demo Box')
+  await dialog.getByLabel('设备内网地址').fill('https://example.test')
+  await dialog.getByLabel('访问子域名').fill('demo')
+  await dialog.getByLabel('密码', {exact:true}).fill('local-fixture-secret')
+  await dialog.getByRole('button', {name:'高级配置：入口路径与可信证书'}).click()
+  await expect(dialog.getByLabel('入口路径')).toHaveAttribute('placeholder','/console/')
+  const saved = page.waitForRequest(r => r.url().endsWith('/api/services') && r.method()==='POST')
+  await dialog.getByRole('button', {name:'保存设备'}).click()
+  expect((await saved).postDataJSON()).toMatchObject({type:'example-box', options:{edition:'v2'}})
+  await expect(dialog).toHaveCount(0)
+  await page.getByRole('button', {name:'Example Box',exact:true}).click()
+  await expect(page.locator('.device-card')).toHaveCount(1)
+  await page.getByRole('button',{name:'管理 Demo Box'}).click()
+  await page.getByRole('button',{name:'编辑设备'}).click()
+  await expect(dialog.getByLabel('控制台版本')).toHaveValue('v2')
+})
+
+test('devices with unavailable plugins remain visible but cannot be opened', async ({ page }) => {
+  await fixture(page)
+  await page.route('**/api/services', route => route.fulfill({json:[{...devices[0], type:'uninstalled'}]}))
+  await page.goto('/')
+  await expect(page.locator('.device-card')).toContainText('插件不可用')
+  await expect(page.getByRole('button',{name:'进入管理后台'})).toBeDisabled()
+  await page.getByRole('button',{name:'管理 主机 PiKVM'}).click()
+  await expect(page.getByRole('button',{name:'编辑设备'})).toBeDisabled()
+  await expect(page.getByRole('button',{name:'移除设备'})).toBeEnabled()
 })

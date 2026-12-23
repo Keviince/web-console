@@ -92,3 +92,26 @@ func rewriteManualProxyResponse(resp *http.Response, s Service, origin string) e
 	resp.Header.Set("Cache-Control", "no-store")
 	return nil
 }
+
+func init() {
+	registerPlugin(devicePlugin{
+		Info:  pluginInfo{ID: "proxy", Label: "手动登录代理", Icon: "link", Mode: modeManual, Entry: "/", Hint: "通过设备子域名访问原页面，手动输入账号密码。不会自动登录，设备内网地址的跳转会改为代理域名。"},
+		Order: 120, Proxy: webProxyHooks(),
+	})
+	registerPlugin(devicePlugin{Info: pluginInfo{ID: "link", Label: "普通链接", Icon: "link", Mode: modeLink, Entry: "/"}, Order: 130})
+}
+
+func webProxyHooks() proxyHooks {
+	return proxyHooks{
+		ForwardAuthorization: true,
+		Rewrite: func(r *http.Request) {
+			r.Header.Set("Accept-Encoding", "identity")
+			// A cached upstream page could contain private addresses.
+			r.Header.Del("If-None-Match")
+			r.Header.Del("If-Modified-Since")
+		},
+		Modify: func(resp *http.Response, s Service, _ *gatewaySession, origin string) error {
+			return rewriteManualProxyResponse(resp, s, origin)
+		},
+	}
+}

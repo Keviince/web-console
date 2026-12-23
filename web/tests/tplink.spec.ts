@@ -1,9 +1,11 @@
 import { test, expect } from '@playwright/test'
+import { readFileSync } from 'node:fs'
 
 test('TP-Link devices share the SLP dropdown and preserve the protocol when saved', async ({ page }) => {
   let saved: unknown
   await page.route('**/api/**', async route => {
     const request = route.request(), path = new URL(request.url()).pathname
+    if (path === '/api/device-plugins') return route.fulfill({ json: JSON.parse(readFileSync(process.env.WEBCONSOLE_PLUGINS_BROWSER_FIXTURE!, 'utf8')) })
     if (path === '/api/me') return route.fulfill({ json: { name: 'Kevin', csrfToken: 'test-csrf', deviceDomain: 'console.example.com' } })
     if (request.method() === 'POST') {
       saved = request.postDataJSON()

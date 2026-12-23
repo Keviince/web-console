@@ -6,6 +6,7 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"math/big"
@@ -319,4 +320,165 @@ func xiaomiReturnPath(value string, s Service) (string, error) {
 	u.Path = stokPath.ReplaceAllString(u.Path, "${1}"+nativeBrowserMarker+"${3}")
 	u.RawPath = ""
 	return u.String(), nil
+}
+
+const tplinkBootstrap = `
+ if(config.authenticated)localStorage.setItem('token',marker);else remove.call(localStorage,'token');
+ Storage.prototype.removeItem=function(key){remove.call(this,key);if(this===localStorage&&key==='token')logout();};
+`
+
+func tplinkBody(r *http.Request, b []byte, s Service, g *gatewaySession, info *nativeRequestInfo) []byte {
+	var data map[string]json.RawMessage
+	if json.Unmarshal(b, &data) == nil {
+		var method string
+		_ = json.Unmarshal(data["method"], &method)
+		info.Login = r.URL.Path == "/" && method == "do" && data["login"] != nil
+		var system map[string]json.RawMessage
+		_ = json.Unmarshal(data["system"], &system)
+		info.Logout = method == "do" && system["logout"] != nil
+		info.Safe = strings.HasSuffix(r.URL.Path, "/ds") && method == "get" && safeSLPRead(data)
+	}
+	return b
+}
+
+func routerAuth(r *http.Request, s Service, g *gatewaySession) {
+	auth := nativeSession(&http.Client{Jar: g.Jar}, s)
+	if auth.Token != "" {
+		r.URL.Path = stokPath.ReplaceAllString(r.URL.Path, "${1}"+auth.Token+"${3}")
+		r.URL.RawPath = ""
+	}
+}
+
+type routerLoginParser func([]byte, Service, map[string]json.RawMessage) (nativeAuth, error)
+
+func (parse routerLoginParser) capture(resp *http.Response, s Service, g *gatewaySession) error {
+	if resp.StatusCode != 200 {
+		return nil
+	}
+	b := responsePrefix(resp, (128<<10)+1)
+	if len(b) > 128<<10 {
+		return errNativeProtocol
+	}
+	var envelope map[string]json.RawMessage
+	if json.Unmarshal(b, &envelope) != nil {
+		return errNativeProtocol
+	}
+	auth, err := parse(b, s, envelope)
+	if err != nil || auth.Token == "" {
+		return err
+	}
+	g.authMu.Lock()
+	saveNativeSession(&http.Client{Jar: g.Jar}, s, auth)
+	g.Version++
+	g.authMu.Unlock()
+	out, _ := json.Marshal(envelope)
+	replaceResponseBody(resp, out)
+	return nil
+}
+
+func safeSLPRead(data map[string]json.RawMessage) bool {
+	if len(data) < 2 {
+		return false
+	}
+	for key, value := range data {
+		if key == "method" {
+			continue
+		}
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(value, &fields) != nil || len(fields) == 0 {
+			return false
+		}
+		for selector := range fields {
+			if selector != "name" && selector != "table" {
+				return false
+			}
+			var one string
+			var list []string
+			if json.Unmarshal(fields[selector], &one) != nil && json.Unmarshal(fields[selector], &list) != nil {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func init() {
+	tplink := nativeProfile{
+		Bootstrap: tplinkBootstrap, Cache: cacheTPLinkStatic, MaskLocation: true,
+		Redirect:    func(path string) bool { return path == "/login.htm" || path == "/mobile_login.htm" },
+		InspectPath: func(path string) bool { return path == "/" || strings.HasSuffix(path, "/ds") },
+		Body:        tplinkBody, OnLogin: routerLoginParser(parseTPLinkLogin).capture,
+	}
+	registerPlugin(devicePlugin{
+		Info: pluginInfo{ID: "tplink", Label: "TP-Link", Mode: modeAuto, Icon: "network", Entry: "/", Description: "网络与路由配置管理",
+			Options: []pluginOption{{Key: "tplink-protocol", Label: "TP-Link 快速登录协议", Hint: "支持 TL-R479G+、TL-ER3229G、TL-AC200；相同协议共用适配。", Choices: []pluginChoice{{Value: "slp", Label: "国内商用 SLP（路由器 / AC）"}}}},
+		},
+		Order: 80, Adapter: tplinkAdapter{}, Normalize: normalizeTPLink,
+		Proxy: tplink.hooks(proxyHooks{ManualEntry: "/login.htm", Apply: routerAuth, CanRetry: safeDeviceRequest}),
+	})
+	xiaomi := nativeProfile{
+		Redirect: func(path string) bool {
+			return path == "/" || path == "/cgi-bin/luci/web" || path == "/cgi-bin/luci/web/home"
+		},
+		Classify: func(r *http.Request, info *nativeRequestInfo) {
+			info.Login = r.Method == "POST" && r.URL.Path == "/cgi-bin/luci/api/xqsystem/login"
+			info.Logout = strings.HasSuffix(r.URL.Path, "/web/logout") || strings.HasSuffix(r.URL.Path, "/api/xqsystem/logout")
+		},
+		OnLogin: routerLoginParser(parseXiaomiLogin).capture, MaskBody: true, MaskLocation: true,
+	}
+	registerPlugin(devicePlugin{
+		Info:  pluginInfo{ID: "xiaomi", Label: "小米路由器", Mode: modeAuto, Icon: "network", Entry: "/cgi-bin/luci/;stok=" + nativeBrowserMarker + "/web/home", FixedUser: "admin", Description: "网络与路由配置管理"},
+		Order: 90, Adapter: xiaomiAdapter{},
+		Proxy: xiaomi.hooks(proxyHooks{ManualEntry: "/cgi-bin/luci/web", Apply: routerAuth, CanRetry: safeRequest}),
+	})
+}
+
+func normalizeTPLink(s *Service, u *url.URL) error {
+	if u.Path == "/login.htm" {
+		u.Path = ""
+	}
+	return nil
+}
+
+func parseTPLinkLogin(b []byte, s Service, envelope map[string]json.RawMessage) (nativeAuth, error) {
+	var auth nativeAuth
+
+	var result tplinkResponse
+	if json.Unmarshal(b, &result) != nil || result.Code == nil {
+		return auth, errNativeProtocol
+	}
+	if *result.Code != 0 {
+		return auth, nil
+	}
+	if !nativeTokenPattern.MatchString(result.Stok) {
+		return auth, errNativeProtocol
+	}
+	auth.Token = result.Stok
+	envelope["stok"], _ = json.Marshal(nativeBrowserMarker)
+
+	return auth, nil
+}
+
+func parseXiaomiLogin(b []byte, s Service, envelope map[string]json.RawMessage) (nativeAuth, error) {
+	var auth nativeAuth
+
+	var result xiaomiResponse
+	if json.Unmarshal(b, &result) != nil || result.Code == nil {
+		return auth, errNativeProtocol
+	}
+	if *result.Code != 0 {
+		return auth, nil
+	}
+	if !nativeTokenPattern.MatchString(result.Token) {
+		return auth, errNativeProtocol
+	}
+	path, err := xiaomiReturnPath(result.URL, s)
+	if err != nil {
+		return auth, err
+	}
+	auth.Token, auth.Username = result.Token, "admin"
+	envelope["token"], _ = json.Marshal(nativeBrowserMarker)
+	envelope["url"], _ = json.Marshal(path)
+
+	return auth, nil
 }
