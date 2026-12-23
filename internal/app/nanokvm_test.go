@@ -126,7 +126,7 @@ func newNano(t *testing.T, legacy bool) *fakeNano {
 func addNano(t *testing.T, a *App, f *fakeNano, slug string) Service {
 	t.Helper()
 	s := Service{ID: token(), Name: slug, Slug: slug, Type: "nanokvm", UpstreamURL: f.server.URL}
-	if err := validateService(&s, a.cfg); err != nil {
+	if err := plugins.validateService(&s, a.cfg); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.store.SaveWithCredentials(context.Background(), s, &Credentials{"admin", "password"}); err != nil {
@@ -358,7 +358,7 @@ func TestPinValidationAndCacheInvalidation(t *testing.T) {
 	cfg := Config{PortalURL: "https://control.example.com", DeviceDomain: "devices.example.com"}
 	for _, pin := range []string{"ignore", "00", strings.Repeat("z", 64)} {
 		s := Service{Name: "nano", Slug: "nano", Type: "nanokvm", UpstreamURL: "https://192.168.1.11", CertificatePin: pin}
-		if validateService(&s, cfg) == nil {
+		if plugins.validateService(&s, cfg) == nil {
 			t.Fatal("invalid pin accepted")
 		}
 	}

@@ -103,6 +103,10 @@ func deviceFailureReason(err error) string {
 		return "interactive_auth_required"
 	case errors.Is(err, errNativeRateLimit):
 		return "login_rate_limited"
+	case errors.Is(err, errLuaQuota):
+		return "plugin_quota_exceeded"
+	case errors.Is(err, errLuaRun), errors.Is(err, errLuaContract):
+		return "plugin_script_failed"
 	case errors.Is(err, errNativeProtocol):
 		return "unsupported_login_protocol"
 	case errors.Is(err, sql.ErrNoRows):
@@ -129,8 +133,8 @@ func (a *App) deviceTestError(w http.ResponseWriter, s Service, stage string, er
 	jsonError(w, http.StatusBadGateway, fmt.Sprintf("%s（错误码：%s，参考编号：%s）", err.Error(), deviceFailureReason(err), requestID))
 }
 
-func checkDeviceConnection(ctx context.Context, service Service, credentials func() (Credentials, error)) (string, error) {
-	plugin := plugins[service.Type]
+func (registry pluginRegistry) checkDeviceConnection(ctx context.Context, service Service, credentials func() (Credentials, error)) (string, error) {
+	plugin := registry[service.Type]
 	if plugin == nil || plugin.Info.Mode == modeLink {
 		return "plugin", errPluginUnavailable
 	}
@@ -192,10 +196,11 @@ func TestStoredDevice(ctx context.Context, cfg Config, slug string, log *slog.Lo
 	if err != nil {
 		return errors.New("未找到指定设备，请使用设备的访问子域名标识")
 	}
-	if plugins[service.Type] != nil && plugins[service.Type].Info.Mode == modeLink {
+	registry := store.registry()
+	if plugin := registry[service.Type]; plugin != nil && plugin.Info.Mode == modeLink {
 		return errors.New("普通链接不进行自动登录测试")
 	}
-	stage, err := checkDeviceConnection(ctx, service, func() (Credentials, error) { return store.Credentials(ctx, service.ID) })
+	stage, err := registry.checkDeviceConnection(ctx, service, func() (Credentials, error) { return store.loginCredentials(ctx, service, registry[service.Type]) })
 	if err != nil {
 		logDeviceFailure(log, "device test failed", service, stage, err)
 		return err

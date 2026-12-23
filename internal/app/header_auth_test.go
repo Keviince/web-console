@@ -46,7 +46,7 @@ func TestHeaderGateway(t *testing.T) {
 			}))
 			defer upstream.Close()
 			s := Service{ID: token(), Slug: kind, Name: kind, Type: kind, UpstreamURL: upstream.URL}
-			if err := validateService(&s, a.cfg); err != nil {
+			if err := plugins.validateService(&s, a.cfg); err != nil {
 				t.Fatal(err)
 			}
 			if (kind == "cpa" && s.EntryPath != "/management.html") || (kind == "basic" && s.EntryPath != "/") {
@@ -112,7 +112,7 @@ func TestBasicRejectsUnauthorizedAndForeignRedirect(t *testing.T) {
 			w.Header().Set("Location", "https://different.invalid/")
 			w.WriteHeader(code)
 		}))
-		_, err := checkDeviceConnection(context.Background(), Service{ID: token(), Type: "basic", UpstreamURL: upstream.URL, EntryPath: "/"}, func() (Credentials, error) { return Credentials{"user", "pass"}, nil })
+		_, err := plugins.checkDeviceConnection(context.Background(), Service{ID: token(), Type: "basic", UpstreamURL: upstream.URL, EntryPath: "/"}, func() (Credentials, error) { return Credentials{"user", "pass"}, nil })
 		upstream.Close()
 		if err == nil {
 			t.Fatalf("unexpected success for %d", code)

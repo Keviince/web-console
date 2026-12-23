@@ -16,6 +16,7 @@ import {
   MoreHorizontal,
   Network,
   Plus,
+  Puzzle,
   Search,
   Server,
   Settings2,
@@ -23,6 +24,7 @@ import {
   X,
 } from 'lucide-react'
 
+import { PluginManager } from './PluginManager'
 import { Modal } from './Modal'
 import { Editor } from './DeviceEditor'
 import { DeviceIcon, type DevicePlugin, type Service } from './devicePlugins'
@@ -42,6 +44,7 @@ export default function App() {
   const [tested, setTested] = useState<Record<string, boolean>>({})
   const [menu, setMenu] = useState<string | null>(null)
   const [deleting, setDeleting] = useState<Service | null>(null)
+  const [managing, setManaging] = useState(false)
   const [help, setHelp] = useState(false)
 
   async function api<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
@@ -62,6 +65,20 @@ export default function App() {
     const result = await response.json()
     if (!response.ok) throw new Error(result.error || '请求失败，请稍后重试')
     return result as T
+  }
+  async function refreshPlugins(id: string) {
+    const [catalog, devices] = await Promise.all([
+      api<DevicePlugin[]>('/api/device-plugins'),
+      api<Service[]>('/api/services'),
+    ])
+    setPlugins(catalog)
+    setServices(devices)
+    setTested((t) => {
+      const next = { ...t }
+      for (const d of devices) if (d.type === id) delete next[d.id]
+      return next
+    })
+    if (kind !== 'all' && !catalog.some((p) => p.id === kind)) setKind('all')
   }
   async function load() {
     setServices(await api<Service[]>('/api/services'))
@@ -297,6 +314,10 @@ export default function App() {
           <div className="topbar-right">
             <button className="icon-button mobile-logout" aria-label="退出登录" title="退出登录" onClick={logout}>
               <LogOut size={17} />
+            </button>
+            <button className="plugin-trigger" onClick={() => setManaging(true)}>
+              <Puzzle size={16} />
+              设备插件
             </button>
             <span className="auth-badge">
               <ShieldCheck size={14} />
@@ -601,6 +622,9 @@ export default function App() {
             </button>
           </div>
         </Modal>
+      )}
+      {managing && (
+        <PluginManager api={api} devices={services} refresh={refreshPlugins} close={() => setManaging(false)} />
       )}
       {help && (
         <Modal title="使用你的设备工作台" close={() => setHelp(false)}>

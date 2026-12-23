@@ -77,7 +77,7 @@ func TestPluginCatalog(t *testing.T) {
 	}
 	for _, info := range items {
 		s := Service{Name: "Example", Slug: "test", Type: info.ID, UpstreamURL: "https://example.test"}
-		if err := validateService(&s, a.cfg); err != nil || s.EntryPath != info.Entry || storesCredentials(info.ID) != (info.Mode == modeAuto) {
+		if err := plugins.validateService(&s, a.cfg); err != nil || s.EntryPath != info.Entry || plugins.storesCredentials(info.ID) != (info.Mode == modeAuto) {
 			t.Fatalf("invalid default for %s: %v", info.ID, err)
 		}
 	}
@@ -127,13 +127,13 @@ func TestPluginExtension(t *testing.T) {
 	}))
 	defer upstream.Close()
 	s := Service{Name: "Box", Slug: "box", Type: "example-box", UpstreamURL: upstream.URL}
-	if err := validateService(&s, a.cfg); err != nil || s.Options["edition"] != "v1" {
+	if err := plugins.validateService(&s, a.cfg); err != nil || s.Options["edition"] != "v1" {
 		t.Fatal("option default", err)
 	}
 	for _, options := range []map[string]string{{"edition": "v3"}, {"secret": "unexpected"}} {
 		invalid := s
 		invalid.Options = options
-		if validateService(&invalid, a.cfg) == nil {
+		if plugins.validateService(&invalid, a.cfg) == nil {
 			t.Fatal("unrecognized option accepted")
 		}
 	}
@@ -168,10 +168,10 @@ func TestMissingPluginFailsClosed(t *testing.T) {
 	a := testApp(t)
 	p, cookie := owner(a)
 	s := Service{ID: token(), Slug: "missing", Name: "Missing", Type: "uninstalled", UpstreamURL: "https://example.test"}
-	if validateService(&s, a.cfg) == nil || storesCredentials(s.Type) {
+	if plugins.validateService(&s, a.cfg) == nil || plugins.storesCredentials(s.Type) {
 		t.Fatal("unregistered type accepted")
 	}
-	if _, err := checkDeviceConnection(t.Context(), s, func() (Credentials, error) { t.Fatal("read credentials"); return Credentials{}, nil }); err != errPluginUnavailable {
+	if _, err := plugins.checkDeviceConnection(t.Context(), s, func() (Credentials, error) { t.Fatal("read credentials"); return Credentials{}, nil }); err != errPluginUnavailable {
 		t.Fatal(err)
 	}
 	if err := a.store.Save(t.Context(), s); err != nil {

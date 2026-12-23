@@ -35,7 +35,7 @@ Built for personal homelabs and self-hosted setups, it brings scattered manageme
 
 ## 🧩 Supported devices
 
-The portal reads device types, entry paths and form options from the backend plugin registry. Plugins ship in the Go binary. Existing device records require no migration. See the [device plugin guide (Chinese)](docs/device-plugins.md) to add a protocol.
+Open **设备插件** in the portal to upload a JSON definition or a Lua script. Confirm installation to use it immediately without rebuilding or restarting the server. Only install reviewed scripts because the login hook receives the device credentials. See the [runtime plugin guide](docs/runtime-plugins.md) and the [built-in Go plugin guide](docs/device-plugins.md) (both in Chinese).
 
 | Category | Devices / platforms | Access method |
 | --- | --- | --- |

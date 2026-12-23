@@ -3,6 +3,7 @@ module github.com/Keviince/web-console
 go 1.26.0
 
 require (
+	github.com/arnodel/golua v0.4.1
 	github.com/coreos/go-oidc/v3 v3.21.0
 	github.com/go-jose/go-jose/v4 v4.1.4
 	github.com/gorilla/websocket v1.5.3

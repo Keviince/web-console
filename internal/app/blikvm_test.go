@@ -144,7 +144,7 @@ func (f *fakeBlikvm) jwt() string { return fmt.Sprintf("header.%d.signature", f.
 func addBlikvm(t *testing.T, a *App, f *fakeBlikvm, slug string) Service {
 	t.Helper()
 	s := Service{ID: token(), Name: slug, Slug: slug, Type: "blikvm", UpstreamURL: f.server.URL}
-	if err := validateService(&s, a.cfg); err != nil {
+	if err := plugins.validateService(&s, a.cfg); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.store.SaveWithCredentials(context.Background(), s, &Credentials{"admin", "password"}); err != nil {
@@ -409,7 +409,7 @@ func TestBlikvmLive(t *testing.T) {
 	}
 	a := testApp(t)
 	s := Service{ID: token(), Name: "BliKVM live", Slug: "native", Type: "blikvm", UpstreamURL: upstream, CertificatePin: os.Getenv("WEBCONSOLE_BLI_LIVE_PIN")}
-	if err := validateService(&s, a.cfg); err != nil {
+	if err := plugins.validateService(&s, a.cfg); err != nil {
 		t.Fatal(err)
 	}
 	cred := Credentials{os.Getenv("WEBCONSOLE_BLI_LIVE_USERNAME"), os.Getenv("WEBCONSOLE_BLI_LIVE_PASSWORD")}

@@ -84,8 +84,8 @@ var plugins = pluginRegistry{}
 var pluginKey = regexp.MustCompile("^[a-z][a-z0-9_-]{0,63}$")
 var errPluginUnavailable = errors.New("设备插件不可用，请检查当前版本是否包含该插件")
 
-// Registration is restricted to package initialization. No runtime code
-// loading, network discovery, or mutable registry endpoints.
+// Compiled plugins are registered during package initialization. Runtime
+// installs publish a separate, immutable snapshot for each Store.
 func registerPlugin(p devicePlugin) {
 	if err := plugins.add(p); err != nil {
 		panic(err)
@@ -183,13 +183,13 @@ func (p *devicePlugin) validateOptions(s *Service) error {
 	return nil
 }
 
-func storesCredentials(kind string) bool {
-	p := plugins[kind]
+func (registry pluginRegistry) storesCredentials(kind string) bool {
+	p := registry[kind]
 	return p != nil && p.Info.Mode == modeAuto
 }
 
-func manualEntry(s Service) string {
-	if p := plugins[s.Type]; p != nil && p.Proxy.ManualEntry != "" {
+func (registry pluginRegistry) manualEntry(s Service) string {
+	if p := registry[s.Type]; p != nil && p.Proxy.ManualEntry != "" {
 		return p.Proxy.ManualEntry
 	}
 	return s.EntryPath

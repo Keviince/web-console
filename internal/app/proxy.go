@@ -21,7 +21,8 @@ func (a *App) serveDevice(w http.ResponseWriter, r *http.Request, s Service) {
 	// browsers send Origin: null; strict-origin also keeps launch tickets
 	// and upstream paths out of Referer headers.
 	w.Header().Set("Referrer-Policy", "strict-origin")
-	plugin := plugins[s.Type]
+	registry := a.store.registry()
+	plugin := registry[s.Type]
 	if plugin == nil || plugin.Info.Mode == modeLink {
 		http.NotFound(w, r)
 		return
@@ -33,7 +34,7 @@ func (a *App) serveDevice(w http.ResponseWriter, r *http.Request, s Service) {
 			return
 		}
 		g := a.sessions.redeem(r.URL.Query().Get("ticket"), s.ID)
-		if g == nil {
+		if g == nil || plugin != a.store.registry()[s.Type] {
 			http.Error(w, "访问票据无效或已过期，请从门户重新打开设备", 403)
 			return
 		}
@@ -53,12 +54,12 @@ func (a *App) serveDevice(w http.ResponseWriter, r *http.Request, s Service) {
 			a.deviceError(w, r, s, g, err)
 			return
 		}
-		a.publishDeviceCookies(w, s, g)
+		plugin.publishDeviceCookies(a, w, s, g)
 		http.Redirect(w, r, s.EntryPath, http.StatusSeeOther)
 		return
 	}
 	g := a.sessions.gateway(a.readCookie(r, gatewayCookie), s.ID)
-	if g == nil {
+	if g == nil || plugin != a.store.registry()[s.Type] {
 		if r.Method == "GET" && !isWebSocket(r) && documentNavigation(r) {
 			http.Redirect(w, r, a.cfg.PortalURL+"/auth/launch?device="+url.QueryEscape(s.Slug), http.StatusFound)
 		} else {
@@ -77,7 +78,7 @@ func (a *App) serveDevice(w http.ResponseWriter, r *http.Request, s Service) {
 			hooks.Clear(&http.Client{Jar: g.Jar}, s)
 		}
 		g.authMu.Unlock()
-		entry := manualEntry(s)
+		entry := registry.manualEntry(s)
 		http.Redirect(w, r, entry, http.StatusSeeOther)
 		return
 	}
@@ -342,8 +343,8 @@ func (t *deviceRoundTripper) send(r *http.Request) (*http.Response, error) {
 	}
 	return resp, err
 }
-func (a *App) publishDeviceCookies(w http.ResponseWriter, s Service, g *gatewaySession) {
-	if publish := plugins[s.Type].Proxy.Publish; publish != nil {
+func (p *devicePlugin) publishDeviceCookies(a *App, w http.ResponseWriter, s Service, g *gatewaySession) {
+	if publish := p.Proxy.Publish; publish != nil {
 		u, _ := url.Parse(s.UpstreamURL + s.EntryPath)
 		publish(a, w.Header(), s, g, u)
 	}
@@ -408,7 +409,8 @@ func (a *App) deviceError(w http.ResponseWriter, r *http.Request, s Service, g *
 // revokeUpstream is best effort; gateway authorization is revoked even when the device is offline.
 func (a *App) revokeUpstream(g *gatewaySession) {
 	s, err := a.store.Get(context.Background(), g.ServiceID)
-	if err != nil || !storesCredentials(s.Type) {
+	plugin := a.store.registry()[s.Type]
+	if err != nil || plugin == nil || plugin.Adapter == nil {
 		return
 	}
 	c, err := clientFor(s, g)
@@ -418,7 +420,7 @@ func (a *App) revokeUpstream(g *gatewaySession) {
 	defer c.Transport.(*http.Transport).CloseIdleConnections()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	_ = plugins[s.Type].Adapter.Logout(ctx, c, s)
+	_ = plugin.Adapter.Logout(ctx, c, s)
 }
 
 var _ io.ReadWriteCloser = (*trackedConn)(nil)

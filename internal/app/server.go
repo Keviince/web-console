@@ -18,6 +18,7 @@ import (
 )
 
 type App struct {
+	configMu    sync.Mutex // serializes plugin lifecycle and dependent service mutations
 	cfg         Config
 	store       *Store
 	sessions    *sessionStore
@@ -188,12 +189,16 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) {
 	if p == nil {
 		return
 	}
+	if r.URL.Path == "/api/runtime-plugins" || strings.HasPrefix(r.URL.Path, "/api/runtime-plugins/") {
+		a.runtimePluginAPI(w, r)
+		return
+	}
 	if r.URL.Path == "/api/device-plugins" {
 		if r.Method != "GET" {
 			w.WriteHeader(405)
 			return
 		}
-		jsonReply(w, 200, plugins.catalog())
+		jsonReply(w, 200, a.store.registry().catalog())
 		return
 	}
 	if r.URL.Path == "/api/me" && r.Method == "GET" {
@@ -217,6 +222,11 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) {
 		jsonReply(w, 200, map[string]bool{"ok": true})
 		return
 	}
+	if r.Method != "GET" && !strings.HasSuffix(r.URL.Path, "/test") {
+		a.configMu.Lock()
+		defer a.configMu.Unlock()
+	}
+	registry := a.store.registry()
 	if r.URL.Path == "/api/services" {
 		switch r.Method {
 		case "GET":
@@ -237,7 +247,7 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			s.ID = token()
-			if err := validateService(&s, a.cfg); err != nil {
+			if err := registry.validateService(&s, a.cfg); err != nil {
 				jsonError(w, 400, err.Error())
 				return
 			}
@@ -245,7 +255,7 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) {
 				jsonError(w, 409, "保存失败，请检查设备子域名是否重复")
 				return
 			}
-			s.HasCredentials = input.Credentials != nil && storesCredentials(s.Type)
+			s.HasCredentials = input.Credentials != nil && registry.storesCredentials(s.Type)
 			jsonReply(w, 201, s)
 		default:
 			w.WriteHeader(405)
@@ -279,13 +289,12 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			next.ID = s.ID
-			if err := validateService(&next, a.cfg); err != nil {
+			if err := registry.validateService(&next, a.cfg); err != nil {
 				jsonError(w, 400, err.Error())
 				return
 			}
-			if input.Credentials == nil && s.HasCredentials && storesCredentials(next.Type) &&
-				(s.Type != next.Type || s.UpstreamURL != next.UpstreamURL || s.TrustedCA != next.TrustedCA ||
-					s.CertificatePin != next.CertificatePin || s.IgnoreCertificateTime != next.IgnoreCertificateTime) {
+			if input.Credentials == nil && s.HasCredentials && registry.storesCredentials(next.Type) &&
+				s.authenticationChanged(next) {
 				jsonError(w, 400, "更改设备类型、地址或证书信任配置时，请重新输入凭据")
 				return
 			}
@@ -295,7 +304,7 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) {
 			}
 			a.sessions.revokeDevice(s.ID)
 			a.dropProxyTransport(s.ID)
-			next.HasCredentials = storesCredentials(next.Type) && (s.HasCredentials || input.Credentials != nil)
+			next.HasCredentials = registry.storesCredentials(next.Type) && (s.HasCredentials || input.Credentials != nil)
 			jsonReply(w, 200, next)
 		case "DELETE":
 			if err := a.store.Delete(r.Context(), s.ID); err != nil {
@@ -310,7 +319,7 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	plugin := plugins[s.Type]
+	plugin := registry[s.Type]
 	if plugin == nil {
 		jsonError(w, 409, errPluginUnavailable.Error())
 		return
@@ -321,7 +330,7 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(405)
 			return
 		}
-		if !storesCredentials(s.Type) {
+		if !registry.storesCredentials(s.Type) {
 			jsonError(w, 400, "此类型不保存账号密码")
 			return
 		}
@@ -359,20 +368,20 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) {
 			jsonReply(w, 200, map[string]string{"message": "普通链接将直接在浏览器打开，未进行代登录检查"})
 			return
 		}
-		a.testDevice(w, r, s)
+		a.testDevice(w, r, s, registry)
 	default:
 		http.NotFound(w, r)
 	}
 }
-func (a *App) testDevice(w http.ResponseWriter, r *http.Request, s Service) {
-	stage, err := checkDeviceConnection(r.Context(), s, func() (Credentials, error) { return a.store.Credentials(r.Context(), s.ID) })
+func (a *App) testDevice(w http.ResponseWriter, r *http.Request, s Service, registry pluginRegistry) {
+	stage, err := registry.checkDeviceConnection(r.Context(), s, func() (Credentials, error) { return a.store.loginCredentials(r.Context(), s, registry[s.Type]) })
 	if err != nil {
 		a.deviceTestError(w, s, stage, err)
 		return
 	}
 	a.log.Info("device test successful", "service", s.ID)
 	message := "连接与自动登录验证通过"
-	if plugins[s.Type].Info.Mode == modeManual {
+	if registry[s.Type].Info.Mode == modeManual {
 		message = "代理连接通过，请在原页面手动登录"
 	}
 	jsonReply(w, 200, map[string]string{"message": message})

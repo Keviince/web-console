@@ -79,7 +79,7 @@ func TestManualProxyOriginalLogin(t *testing.T) {
 	}))
 	defer upstream.Close()
 	s := Service{ID: token(), Name: "Manual router", Slug: "manual-proxy", Type: "proxy", UpstreamURL: upstream.URL}
-	if err := validateService(&s, a.cfg); err != nil || s.EntryPath != "/" {
+	if err := plugins.validateService(&s, a.cfg); err != nil || s.EntryPath != "/" {
 		t.Fatalf("invalid proxy config: %v", err)
 	}
 	if err := a.store.Save(context.Background(), s); err != nil {
@@ -175,7 +175,7 @@ func TestManualProxyCredentialsAndConnection(t *testing.T) {
 	}))
 	defer upstream.Close()
 	s.UpstreamURL = upstream.URL
-	if stage, err := checkDeviceConnection(context.Background(), s, func() (Credentials, error) { t.Fatal("read saved credentials"); return Credentials{}, nil }); err != nil || stage != "connection" || hits.Load() != 1 {
+	if stage, err := plugins.checkDeviceConnection(context.Background(), s, func() (Credentials, error) { t.Fatal("read saved credentials"); return Credentials{}, nil }); err != nil || stage != "connection" || hits.Load() != 1 {
 		t.Fatalf("reachability test failed: %s %v", stage, err)
 	}
 }

@@ -81,15 +81,15 @@ func TestTPLinkPublicFirmwareProtocols(t *testing.T) {
 func TestTPLinkLoginURLAndProtocolValidation(t *testing.T) {
 	cfg := Config{PortalURL: "https://portal.example", DeviceDomain: "devices.example"}
 	s := Service{Name: "TP-Link", Slug: "tplink", Type: "tplink", UpstreamURL: "http://192.168.1.2/login.htm"}
-	if err := validateService(&s, cfg); err != nil || s.UpstreamURL != "http://192.168.1.2" || s.EntryPath != "/" || s.TPLinkProtocol != "slp" {
+	if err := plugins.validateService(&s, cfg); err != nil || s.UpstreamURL != "http://192.168.1.2" || s.EntryPath != "/" || s.TPLinkProtocol != "slp" {
 		t.Fatalf("login URL normalization failed: %v", err)
 	}
 	s.TPLinkProtocol = "unknown"
-	if validateService(&s, cfg) == nil {
+	if plugins.validateService(&s, cfg) == nil {
 		t.Fatal("accepted an unsupported protocol")
 	}
 	s.Type = "proxy"
-	if err := validateService(&s, cfg); err != nil || strings.Contains(s.TPLinkProtocol, "unknown") {
+	if err := plugins.validateService(&s, cfg); err != nil || strings.Contains(s.TPLinkProtocol, "unknown") {
 		t.Fatal("protocol retained after changing type")
 	}
 }

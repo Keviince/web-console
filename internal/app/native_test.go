@@ -183,7 +183,7 @@ func newNative(t *testing.T, kind string) *fakeNative {
 func addNative(t *testing.T, a *App, f *fakeNative, slug string) Service {
 	t.Helper()
 	s := Service{ID: token(), Slug: slug, Name: slug, Type: f.kind, UpstreamURL: f.server.URL}
-	if err := validateService(&s, a.cfg); err != nil {
+	if err := plugins.validateService(&s, a.cfg); err != nil {
 		t.Fatal(err)
 	}
 	user := "admin"
@@ -319,7 +319,7 @@ func TestNativeManualLoginAndTicketRenewal(t *testing.T) {
 			g.Manual = true
 			clearNativeSession(&http.Client{Jar: g.Jar}, s)
 			g.authMu.Unlock()
-			page := blikvmDocument(a, s, g, manualEntry(s))
+			page := blikvmDocument(a, s, g, plugins.manualEntry(s))
 			if page.Code != 200 || f.logins.Load() != before {
 				t.Fatal("manual page resubmitted stored credentials")
 			}

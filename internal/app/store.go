@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 
 	_ "modernc.org/sqlite"
 )
@@ -50,8 +51,9 @@ func validateCredentials(c *Credentials) error {
 }
 
 type Store struct {
-	db   *sql.DB
-	aead cipher.AEAD
+	runtime atomic.Pointer[pluginSnapshot]
+	db      *sql.DB
+	aead    cipher.AEAD
 }
 
 func OpenStore(dir string, key []byte) (*Store, error) {
@@ -96,7 +98,12 @@ func OpenStore(dir string, key []byte) (*Store, error) {
 		return nil, err
 	}
 	_ = os.Chmod(path, 0600)
-	return &Store{db: db, aead: aead}, nil
+	store := &Store{db: db, aead: aead}
+	if err := store.loadPlugins(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return store, nil
 }
 func (s *Store) Close() error { return s.db.Close() }
 func (s *Store) List(ctx context.Context) ([]Service, error) {
@@ -159,7 +166,7 @@ func (s *Store) SaveWithCredentials(ctx context.Context, item Service, cred *Cre
 	if err != nil {
 		return err
 	}
-	if !storesCredentials(item.Type) {
+	if !s.registry().storesCredentials(item.Type) {
 		_, err = tx.ExecContext(ctx, "UPDATE services SET credentials=NULL WHERE id=?", item.ID)
 	} else if cred != nil {
 		var encrypted []byte
@@ -182,7 +189,7 @@ func (s *Store) SetCredentials(ctx context.Context, id string, c Credentials) er
 	if err != nil {
 		return err
 	}
-	if !storesCredentials(item.Type) {
+	if !s.registry().storesCredentials(item.Type) {
 		return errors.New("此类型不保存账号密码")
 	}
 	encrypted, err := s.encryptCredentials(id, c)
@@ -211,12 +218,36 @@ func (s *Store) encryptCredentials(id string, c Credentials) ([]byte, error) {
 	encrypted := s.aead.Seal(nonce, nonce, b, []byte(id))
 	return encrypted, nil
 }
+
+// Read the binding and its secret in one SQLite snapshot. A probe may
+// have waited on the network while a device was edited or a plugin replaced.
+func (s *Store) loginCredentials(ctx context.Context, expected Service, plugin *devicePlugin) (Credentials, error) {
+	var config, encrypted []byte
+	var saved Service
+	if err := s.db.QueryRowContext(ctx, "SELECT config, credentials FROM services WHERE id=?", expected.ID).Scan(&config, &encrypted); err != nil {
+		return Credentials{}, err
+	}
+	if json.Unmarshal(config, &saved) != nil || saved.authenticationChanged(expected) || plugin == nil || plugin != s.registry()[expected.Type] {
+		return Credentials{}, errors.New("设备或插件已变更，请从工作台重新打开")
+	}
+	return s.decryptCredentials(expected.ID, encrypted)
+}
+
+func (s Service) authenticationChanged(next Service) bool {
+	return s.Type != next.Type || s.UpstreamURL != next.UpstreamURL || s.TrustedCA != next.TrustedCA ||
+		s.CertificatePin != next.CertificatePin || s.IgnoreCertificateTime != next.IgnoreCertificateTime
+}
+
 func (s *Store) Credentials(ctx context.Context, id string) (Credentials, error) {
 	var b []byte
 	var c Credentials
 	if err := s.db.QueryRowContext(ctx, "SELECT credentials FROM services WHERE id=?", id).Scan(&b); err != nil {
 		return c, err
 	}
+	return s.decryptCredentials(id, b)
+}
+func (s *Store) decryptCredentials(id string, b []byte) (Credentials, error) {
+	var c Credentials
 	if len(b) < s.aead.NonceSize() {
 		return c, errors.New("未配置设备账号密码")
 	}
@@ -227,13 +258,13 @@ func (s *Store) Credentials(ctx context.Context, id string) (Credentials, error)
 	err = json.Unmarshal(plain, &c)
 	return c, err
 }
-func validateService(s *Service, cfg Config) error {
+func (registry pluginRegistry) validateService(s *Service, cfg Config) error {
 	s.Name = strings.TrimSpace(s.Name)
 	s.Slug = strings.ToLower(strings.TrimSpace(s.Slug))
 	if s.Name == "" || len(s.Name) > 120 || !validSlug(s.Slug) {
 		return errors.New("名称必填，子域名仅支持小写字母、数字和连字符")
 	}
-	plugin := plugins[s.Type]
+	plugin := registry[s.Type]
 	if plugin == nil {
 		return errors.New("不支持的设备类型")
 	}

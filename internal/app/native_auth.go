@@ -61,7 +61,11 @@ func clearNativeSession(c *http.Client, s Service) {
 
 func nativeJSON(resp *http.Response, output any) error {
 	defer resp.Body.Close()
-	b, err := io.ReadAll(io.LimitReader(resp.Body, (128<<10)+1))
+	return readNativeJSON(resp.Body, output)
+}
+
+func readNativeJSON(body io.Reader, output any) error {
+	b, err := io.ReadAll(io.LimitReader(body, (128<<10)+1))
 	if err != nil || len(b) > 128<<10 || json.Unmarshal(b, output) != nil {
 		return errNativeProtocol
 	}

@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "custom-device-panel",
+  "version": "1.0.0",
+  "label": "设备控制面板",
+  "icon": "server",
+  "entry": "/admin/",
+  "description": "通过设备原生表单登录",
+  "auth": {
+    "type": "form",
+    "loginPath": "/login",
+    "checkPath": "/api/me",
+    "usernameField": "username",
+    "passwordField": "password",
+    "sessionCookie": "sid"
+  }
+}

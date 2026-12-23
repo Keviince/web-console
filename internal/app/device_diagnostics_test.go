@@ -139,7 +139,7 @@ func TestPiKVMHTTPSPreflightNeverSubmitsStoredPassword(t *testing.T) {
 		http.Redirect(w, r, "https://"+r.Host+r.URL.Path, 301)
 	}))
 	defer server.Close()
-	stage, err := checkDeviceConnection(context.Background(), Service{ID: "device", Type: "pikvm", UpstreamURL: server.URL}, func() (Credentials, error) { return Credentials{"admin", "sensitive-password"}, nil })
+	stage, err := plugins.checkDeviceConnection(context.Background(), Service{ID: "device", Type: "pikvm", UpstreamURL: server.URL}, func() (Credentials, error) { return Credentials{"admin", "sensitive-password"}, nil })
 	if err == nil || stage != "preflight" || deviceFailureReason(err) != "https_required" || posts.Load() != 0 {
 		t.Fatal("HTTPS redirect was detected after sending credentials")
 	}

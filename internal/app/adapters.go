@@ -137,7 +137,7 @@ func (a *App) ensureLogin(ctx context.Context, s Service, g *gatewaySession, fai
 	if g.isClosed() {
 		return errors.New("设备访问会话已撤销，请从门户重新打开")
 	}
-	p := plugins[s.Type]
+	p := a.store.registry()[s.Type]
 	if p == nil || p.Info.Mode == modeLink {
 		return errPluginUnavailable
 	}
@@ -170,7 +170,7 @@ func (a *App) ensureLogin(ctx context.Context, s Service, g *gatewaySession, fai
 		return g.LastError
 	}
 	g.LastAttempt = time.Now()
-	cred, err := a.store.Credentials(ctx, s.ID)
+	cred, err := a.store.loginCredentials(ctx, s, p)
 	stage := "credentials"
 	if err == nil {
 		stage = "login"

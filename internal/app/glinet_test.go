@@ -127,7 +127,7 @@ func newGlinet(t *testing.T) *fakeGlinet {
 func addGlinet(t *testing.T, a *App, f *fakeGlinet, slug string) Service {
 	t.Helper()
 	s := Service{ID: token(), Name: slug, Slug: slug, Type: "glinet", UpstreamURL: f.server.URL}
-	if err := validateService(&s, a.cfg); err != nil {
+	if err := plugins.validateService(&s, a.cfg); err != nil {
 		t.Fatal(err)
 	}
 	if s.EntryPath != "/#/" {
@@ -256,7 +256,7 @@ func TestGlinetManualMFAAndLogout(t *testing.T) {
 	if page := blikvmDocument(a, s, g, "/"); page.Code != 200 || f.logins.Load() != before || nativeSession(&http.Client{Jar: g.Jar}, s).Token != "" {
 		t.Fatal("logout caused an automatic login")
 	}
-	stage, err := checkDeviceConnection(context.Background(), s, func() (Credentials, error) { return Credentials{"admin", "password"}, nil })
+	stage, err := plugins.checkDeviceConnection(context.Background(), s, func() (Credentials, error) { return Credentials{"admin", "password"}, nil })
 	if stage != "login" || !errors.Is(err, errGLInteractive) || f.logouts.Load() != 1 {
 		t.Fatal("connection test ignored MFA or changed another session")
 	}
@@ -318,7 +318,7 @@ func TestGlinetBridgeBrowserFixture(t *testing.T) {
 		}
 	}
 	before := f.logouts.Load()
-	if _, err := checkDeviceConnection(context.Background(), s, func() (Credentials, error) { return Credentials{"admin", "password"}, nil }); err != nil || f.logouts.Load() != before {
+	if _, err := plugins.checkDeviceConnection(context.Background(), s, func() (Credentials, error) { return Credentials{"admin", "password"}, nil }); err != nil || f.logouts.Load() != before {
 		t.Fatal("connection test logged out another native session", err)
 	}
 }

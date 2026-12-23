@@ -124,17 +124,17 @@ func TestServiceValidation(t *testing.T) {
 	cfg := Config{PortalURL: "https://control.example.com", DeviceDomain: "devices.example.com"}
 	for _, raw := range []string{"https://user:secret@192.168.1.1", "file:///etc/passwd", "http://control.example.com", "http://one.devices.example.com", "http://192.168.1.1/path", "http://192.168.1.1?password=secret"} {
 		s := Service{Name: "test", Slug: "test", Type: "pikvm", UpstreamURL: raw}
-		if validateService(&s, cfg) == nil {
+		if plugins.validateService(&s, cfg) == nil {
 			t.Errorf("accepted invalid upstream %q", raw)
 		}
 	}
 	s := Service{Name: "test", Slug: "TEST", Type: "openwrt", UpstreamURL: "http://192.168.1.1"}
-	if err := validateService(&s, cfg); err != nil || s.EntryPath != "/cgi-bin/luci/" || s.Slug != "test" {
+	if err := plugins.validateService(&s, cfg); err != nil || s.EntryPath != "/cgi-bin/luci/" || s.Slug != "test" {
 		t.Fatalf("defaults: %v", err)
 	}
 	for _, entry := range []string{"//evil.example", "/\\evil.example", "/__webconsole/start", "https://evil.example", "/x\r\nheader"} {
 		s.EntryPath = entry
-		if validateService(&s, cfg) == nil {
+		if plugins.validateService(&s, cfg) == nil {
 			t.Errorf("accepted bad entry %q", entry)
 		}
 	}
@@ -144,7 +144,7 @@ func TestIgnoreCertificateTimeConfiguration(t *testing.T) {
 	cfg := Config{PortalURL: "https://control.example.com", DeviceDomain: "devices.example.com"}
 	for _, raw := range []string{"https://192.168.1.13", "http://192.168.1.13"} {
 		s := Service{Name: "GLKVM", Slug: "glkvm", Type: "glinet", UpstreamURL: raw, IgnoreCertificateTime: true}
-		if validateService(&s, cfg) == nil {
+		if plugins.validateService(&s, cfg) == nil {
 			t.Fatal("time override accepted without a certificate pin")
 		}
 		if _, err := newTransport(s); err == nil {
@@ -152,7 +152,7 @@ func TestIgnoreCertificateTimeConfiguration(t *testing.T) {
 		}
 	}
 	s := Service{ID: "glkvm", Name: "GLKVM", Slug: "glkvm", Type: "glinet", UpstreamURL: "https://192.168.1.13", CertificatePin: string(bytes.Repeat([]byte("01"), 32)), IgnoreCertificateTime: true}
-	if err := validateService(&s, cfg); err != nil {
+	if err := plugins.validateService(&s, cfg); err != nil {
 		t.Fatal(err)
 	}
 	store, err := OpenStore(t.TempDir(), bytes.Repeat([]byte{7}, 32))
@@ -178,7 +178,7 @@ func TestIgnoreCertificateTimeConfiguration(t *testing.T) {
 	}
 	s.Type = "link"
 	s.IgnoreCertificateTime = true
-	if err := validateService(&s, cfg); err != nil || s.IgnoreCertificateTime || s.CertificatePin != "" {
+	if err := plugins.validateService(&s, cfg); err != nil || s.IgnoreCertificateTime || s.CertificatePin != "" {
 		t.Fatal("ordinary link retained the TLS override")
 	}
 }
