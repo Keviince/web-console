@@ -164,10 +164,10 @@ func (a *App) serveDevice(w http.ResponseWriter, r *http.Request, s Service) {
 			// Forwarded headers from the browser are removed by ReverseProxy.Rewrite.
 			p.Out.Header.Set("X-Forwarded-Proto", strings.Split(a.cfg.PortalURL, ":")[0])
 			p.Out.Header.Set("X-Forwarded-Host", r.Host)
-			if s.Type != "proxy" {
+			if s.Type != "proxy" && !headerKind(s.Type) {
 				p.Out.Header.Del("Authorization")
 			}
-			if s.Type == "proxy" {
+			if s.Type == "proxy" || headerKind(s.Type) {
 				p.Out.Header.Set("Accept-Encoding", "identity")
 				// Always rewrite a complete fresh page instead of reusing a cached
 				// upstream representation containing private-address URLs.
@@ -204,9 +204,12 @@ func (a *App) serveDevice(w http.ResponseWriter, r *http.Request, s Service) {
 			if s.Type == "tplink" {
 				cacheTPLinkStatic(resp)
 			}
-			if s.Type == "proxy" {
+			if s.Type == "proxy" || s.Type == "basic" || (s.Type == "cpa" && r.URL.Path == "/management.html") {
 				if err := rewriteManualProxyResponse(resp, s, a.cfg.deviceOrigin(s.Slug)); err != nil {
 					return err
+				}
+				if s.Type == "cpa" {
+					bridgeCPA(resp, g)
 				}
 			}
 			if s.Type == "blikvm" && strings.HasPrefix(r.URL.Path, blikvmAPI+"/auth/") {
@@ -403,6 +406,9 @@ func (t *deviceRoundTripper) send(r *http.Request) (*http.Response, error) {
 	}
 	if quickLoginKind(t.service.Type) {
 		applyNativeAuth(out, t.service, t.session)
+	}
+	if headerKind(t.service.Type) {
+		applyHeaderAuth(out, t.service, t.session)
 	}
 	resp, err := t.base.RoundTrip(out)
 	if err == nil {

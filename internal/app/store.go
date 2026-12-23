@@ -234,7 +234,7 @@ func validateService(s *Service, cfg Config) error {
 	if s.Name == "" || len(s.Name) > 120 || !validSlug(s.Slug) {
 		return errors.New("名称必填，子域名仅支持小写字母、数字和连字符")
 	}
-	if s.Type != "pikvm" && s.Type != "nanokvm" && s.Type != "blikvm" && s.Type != "openwrt" && s.Type != "link" && s.Type != "proxy" && !quickLoginKind(s.Type) {
+	if s.Type != "pikvm" && s.Type != "nanokvm" && s.Type != "blikvm" && s.Type != "openwrt" && s.Type != "link" && s.Type != "proxy" && !quickLoginKind(s.Type) && !headerKind(s.Type) {
 		return errors.New("不支持的设备类型")
 	}
 	u, err := url.Parse(s.UpstreamURL)
@@ -271,7 +271,11 @@ func validateService(s *Service, cfg Config) error {
 	} else {
 		s.UpstreamURL = strings.TrimRight(s.UpstreamURL, "/")
 		if s.EntryPath == "" {
-			if s.Type == "pikvm" {
+			if s.Type == "cpa" {
+				s.EntryPath = "/management.html"
+			} else if s.Type == "basic" {
+				s.EntryPath = "/"
+			} else if s.Type == "pikvm" {
 				s.EntryPath = "/kvm/"
 			} else if s.Type == "nanokvm" {
 				s.EntryPath = "/#/"

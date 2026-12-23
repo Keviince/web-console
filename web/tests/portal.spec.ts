@@ -15,6 +15,7 @@ async function fixture(page: Page) {
     else if (path === '/api/services' && req.method() === 'POST') {
       const { credentials, ...input } = req.postDataJSON()
       if (input.type === 'proxy') expect(credentials).toBeUndefined()
+      else if (input.type === 'cpa') expect(credentials).toEqual({ username: 'management', password: 'local-fixture-secret' })
       else expect(credentials).toEqual({ username: 'admin', password: 'local-fixture-secret' })
       expect(req.headers()['x-csrf-token']).toBe('fixture-csrf')
       body = { ...input, id: 'new', hasCredentials: input.type !== 'proxy' }; items.push(body as typeof devices[number])
@@ -23,6 +24,27 @@ async function fixture(page: Page) {
     else if (req.method() === 'DELETE') { items = items.filter(s => path !== `/api/services/${s.id}`); body = { ok: true } }
     else if (path === '/api/logout') body = { ok: true }
     await route.fulfill({ json: body })
+  })
+}
+for (const kind of ['HTTP Basic Auth', 'CLIProxyAPI']) {
+  test('add ' + kind, async ({page}) => {
+    await fixture(page)
+    await page.goto('/')
+    await page.getByRole('button', {name: '添加设备'}).click()
+    const dialog = page.getByRole('dialog')
+    await dialog.getByRole('button', {name: kind, exact: true}).click()
+    await dialog.getByLabel('设备名称').fill('Test ' + kind)
+    await dialog.getByLabel('设备内网地址').fill('https://192.168.1.90')
+    await dialog.getByLabel('访问子域名').fill('test-auth')
+    if (kind === 'CLIProxyAPI') {
+      await expect(dialog.getByLabel('账号')).toHaveCount(0)
+      await dialog.getByLabel('管理密钥').fill('local-fixture-secret')
+    } else {
+      await dialog.getByLabel('账号').fill('admin')
+      await dialog.getByLabel('密码', {exact:true}).fill('local-fixture-secret')
+    }
+    await dialog.getByRole('button', {name:'保存设备'}).click()
+    await expect(page.getByRole('heading', {name:'Test ' + kind})).toBeVisible()
   })
 }
 test('login screen and Authentik entry', async ({ page }) => {

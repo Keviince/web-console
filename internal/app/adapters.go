@@ -42,6 +42,8 @@ func adapterFor(kind string) deviceAdapter {
 		return glinetAdapter{}
 	}
 	switch kind {
+	case "basic", "cpa":
+		return headerAdapter{}
 	case "pve":
 		return pveAdapter{}
 	case "esxi":

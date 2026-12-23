@@ -275,6 +275,13 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) {
 				jsonError(w, 400, err.Error())
 				return
 			}
+			if input.Credentials == nil && s.HasCredentials && storesCredentials(next.Type) &&
+				(headerKind(s.Type) || headerKind(next.Type)) &&
+				(s.Type != next.Type || s.UpstreamURL != next.UpstreamURL || s.TrustedCA != next.TrustedCA ||
+					s.CertificatePin != next.CertificatePin || s.IgnoreCertificateTime != next.IgnoreCertificateTime) {
+				jsonError(w, 400, "更改设备类型、地址或证书信任配置时，请重新输入凭据")
+				return
+			}
 			if err := a.store.SaveWithCredentials(r.Context(), next, input.Credentials); err != nil {
 				jsonError(w, 409, "保存失败，请检查设备子域名是否重复")
 				return
